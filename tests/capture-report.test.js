@@ -37,6 +37,7 @@ class Element {
     classes = new Set();
     style = styleDeclaration();
     dataset = {};
+    attributes = {};
     listeners = new Map();
     layoutWidth = 40;
     layoutHeight = 32;
@@ -93,7 +94,8 @@ class Element {
         const height = this.offsetHeight;
         return { left, top, right: left + width, bottom: top + height, width, height, x: left, y: top };
     }
-    setAttribute() {}
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    getAttribute(name) { return this.attributes[name] ?? null; }
     set innerHTML(value) { this.children = []; this.ownText = value; }
     get textContent() { return this.ownText + this.children.map(child => child.textContent).join(' '); }
     set textContent(value) { this.children = []; this.ownText = String(value); }
@@ -136,10 +138,16 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
         document,
         getComputedStyle,
         chat: [], chat_metadata: initialMetadata, main_api: 'openai',
+        extension_prompts: {},
+        extension_prompt_types: { NONE: -1, IN_PROMPT: 0, IN_CHAT: 1, BEFORE_PROMPT: 2 },
+        NOTE_MODULE_NAME: '2_floating_prompt',
         extension_settings: extensionSettings,
         metadata_keys: { depth: 'noteDepth', prompt: 'notePrompt' },
         world_info_position: { before: 0, after: 1, ANTop: 2, ANBottom: 3, atDepth: 4, EMTop: 5, EMBottom: 6 },
-        event_types: { GENERATION_STARTED: 'generation', CHAT_CHANGED: 'chat', WORLD_INFO_ACTIVATED: 'activated' },
+        event_types: {
+            GENERATION_STARTED: 'generation', GENERATION_STOPPED: 'generation-stopped',
+            GENERATION_ENDED: 'generation-ended', CHAT_CHANGED: 'chat', WORLD_INFO_ACTIVATED: 'activated',
+        },
         eventSource,
         saveSettingsDebounced() { saves++; },
         getCurrentChatId: () => currentChatId,
@@ -153,7 +161,7 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
         isAdmin: () => admin,
         getCurrentUserHandle: () => handle,
         getTokenCountAsync(...args) { tokenCalls.push(args); return tokenizer(...args); },
-        delay: async () => {},
+        delay: view.delay ?? (async () => {}),
         promptManager: {},
         SlashCommand: { fromProps: props => props },
         SlashCommandParser: { commands, addCommandObject(command) { commands[command.name] = command; } },
@@ -180,6 +188,7 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
             if (emit) eventSource.emit('chat');
         },
         get panel() { return context.window.STWII.panel; },
+        get popup() { return popup; },
         activate(entries) { return eventSource.listeners('activated')[0](entries); },
         triggered() { return JSON.parse(commands['wi-triggered'].callback()); },
         setSetting(name, value) {
@@ -609,6 +618,9 @@ test('activation and rendering preserve frozen host entries and timed-effect met
     const entry = Object.freeze(activeEntry('Frozen book', 1, { key: Object.freeze(['trigger']), position: 2 }));
     const original = JSON.stringify(entry);
     f.metadata.timedWorldInfo = Object.freeze({ sticky: Object.freeze({ 'Frozen book.1': Object.freeze({ end: 3 }) }) });
+    f.context.extension_prompts[f.context.NOTE_MODULE_NAME] = { value: 'Prepared note', position: 1, depth: 2, role: 0 };
+    start(f);
+    complete(f, [entry]);
     await f.activate(Object.freeze([entry]));
     assert.equal(JSON.stringify(entry), original);
     assert.equal(f.metadata.timedWorldInfo.sticky['Frozen book.1'].end, 3);
@@ -1151,4 +1163,324 @@ test('scan marker text in a lorebook name never starts a different build', () =>
     complete(f, [entry]);
     assert.equal(f.metadata.stwiiBuilds[0].runId, runId);
     assert.equal(f.metadata.stwiiBuilds[0].added[0].primary, 'keyword');
+});
+
+test('a delayed empty badge update cannot replace a newer chat activation', async () => {
+    const pending = [];
+    const f = fixture(true, 'alice', {}, undefined, {
+        delay: milliseconds => new Promise(resolve => pending.push({ milliseconds, resolve })),
+    });
+    const trigger = f.context.window.STWII.trigger;
+    f.activate([activeEntry('Old chat')]);
+    f.switchChat({}, 'chat-b');
+    f.activate([activeEntry('New chat')]);
+    for (const wait of [...pending].sort((a, b) => a.milliseconds - b.milliseconds)) {
+        wait.resolve();
+        await Promise.resolve();
+    }
+    await settleTokens();
+    assert.equal(trigger.getAttribute('data-stwii--badge-count'), '1');
+    assert.deepEqual(f.triggered().map(entry => entry.world), ['New chat']);
+    assert.ok(![...trigger.classes].some(name => name.startsWith('stwii--badge-')));
+});
+
+test('silent same-generation and legacy chat switches reset drafts, active entries, and pending tokens', async () => {
+    for (const generation of [undefined, 'current-generation']) {
+        for (const gateway of ['triggered', 'report', 'capture', 'activation']) {
+            let resolveOld;
+            const stamp = generation ? { stwiiDataGeneration: generation } : {};
+            const settings = generation ? { worldInfoInfo: { cleanupGeneration: generation } } : {};
+            const f = fixture(true, 'alice', settings, text => text === 'old content'
+                ? new Promise(resolve => { resolveOld = resolve; }) : Promise.resolve(2), { metadata: { ...stamp } });
+            const old = activeEntry('Same book', 1, { content: 'old content' });
+            f.activate([old]);
+            processing(f, old, 'keyword from chat A');
+            await settleTokens();
+            const metadataB = { ...reportMetadata('Saved B history'), ...stamp };
+            f.switchChat(metadataB, 'chat-b', false);
+            if (gateway === 'triggered') assert.deepEqual(f.triggered(), []);
+            if (gateway === 'report') assert.ok((await f.report()).includes('Saved B history'));
+            if (gateway === 'capture') {
+                commit(f, activeEntry('Same book'));
+                assert.equal(metadataB.stwiiActivationEvents.at(-1).primary, null);
+            }
+            if (gateway === 'activation') f.activate([activeEntry('New B entry', 2, { content: 'new content' })]);
+            resolveOld(99);
+            await settleTokens();
+            assert.equal(metadataB.stwiiBuilds[0].added[0].world, 'Saved B history');
+            if (gateway === 'activation') {
+                assert.equal(totalText(f), 'Loaded lore: ≈2 tokens');
+                assert.deepEqual(f.triggered().map(entry => entry.world), ['New B entry']);
+            } else {
+                assertEmptyPanel(f);
+                assert.deepEqual(f.triggered(), []);
+            }
+        }
+    }
+});
+
+test('message-history toggles use the activation snapshot even when initially grouped or disabled', () => {
+    for (const initialSettings of [{}, { group: false, mes: false }]) {
+        const f = fixture(true, 'alice', { worldInfoInfo: initialSettings });
+        f.context.chat.push({ mes: 'Original first sentence.' }, { mes: 'Original last sentence.' });
+        f.activate([activeEntry()]);
+        f.context.chat[0].mes = 'Edited after activation.';
+        f.context.chat.push({ mes: 'Added after activation.' });
+        f.setSetting('group', false);
+        f.setSetting('mes', true);
+        const excerpts = elementsWithClass(f.panel, 'stwii--messages').map(element => element.textContent).join(' ');
+        assert.ok(excerpts.includes('Original first sentence.'));
+        assert.ok(excerpts.includes('Original last sentence.'));
+        assert.ok(!excerpts.includes('Edited after activation.'));
+        assert.ok(!excerpts.includes('Added after activation.'));
+    }
+});
+
+test('swipe snapshots omit the old response once and survive repeated layout toggles', () => {
+    const f = fixture();
+    f.context.chat.push({ mes: 'User question.' }, { mes: 'Previous response to replace.' });
+    f.eventSource.emit('generation', 'swipe');
+    f.activate([activeEntry()]);
+    f.context.chat.push({ mes: 'New response after activation.' });
+    for (let i = 0; i < 3; i++) {
+        f.setSetting('group', false);
+        f.setSetting('mes', true);
+        const excerpts = elementsWithClass(f.panel, 'stwii--messages').map(element => element.textContent).join(' ');
+        assert.ok(excerpts.includes('User question.'));
+        assert.ok(!excerpts.includes('Previous response to replace.'));
+        assert.ok(!excerpts.includes('New response after activation.'));
+        f.setSetting('mes', false);
+        f.setSetting('group', true);
+    }
+});
+
+test('prepared Author Note survives WI completion and redraws without being replaced by live settings or WI text', () => {
+    const f = fixture(true, 'alice', { worldInfoInfo: { group: false } });
+    const note = { value: 'Prepared substituted note.', position: 1, depth: 2, role: 0 };
+    f.context.extension_prompts[f.context.NOTE_MODULE_NAME] = note;
+    f.metadata.notePrompt = 'Raw metadata note.';
+    f.metadata.noteDepth = 7;
+    const entry = activeEntry('AN book', 1, { position: 2 });
+    start(f);
+    note.value = 'WI top. Prepared substituted note. WI bottom.';
+    complete(f, [entry]);
+    f.activate([entry]);
+    note.value = 'Changed after activation.';
+    note.depth = 9;
+    f.setSetting('group', true);
+    f.setSetting('group', false);
+    const [row] = elementsWithClass(f.panel, 'stwii--note');
+    assert.ok(row.title.includes('Prepared substituted note.'));
+    assert.ok(!row.title.includes('WI top.'));
+    assert.ok(!row.title.includes('Changed after activation.'));
+    assert.ok(!row.title.includes('Raw metadata note.'));
+    assert.equal(f.triggered()[0].depth, 2.1);
+});
+
+test('empty prepared notes still place AN anchors and non-chat notes use a separate context row', () => {
+    const empty = fixture(true, 'alice', { worldInfoInfo: { group: false } });
+    empty.context.extension_prompts[empty.context.NOTE_MODULE_NAME] = { value: '', position: 1, depth: 3, role: 0 };
+    const anchored = [activeEntry('AN book', 1, { position: 2 }), activeEntry('AN book', 2, { position: 3 })];
+    start(empty);
+    complete(empty, anchored);
+    empty.activate(anchored);
+    assert.deepEqual(empty.triggered().map(entry => entry.depth), [3.1, 3]);
+    assert.equal(elementsWithClass(empty.panel, 'stwii--note').length, 0);
+    for (const [position, location] of [[0, 'after story'], [2, 'before story'], [-1, null]]) {
+        const f = fixture(true, 'alice', { worldInfoInfo: { group: false } });
+        f.context.extension_prompts[f.context.NOTE_MODULE_NAME] = { value: 'Prepared outside-chat note.', position, depth: 2, role: 0 };
+        start(f);
+        complete(f, anchored);
+        f.activate(anchored);
+        const rows = elementsWithClass(f.panel, 'stwii--note-context');
+        assert.equal(rows.length, location ? 1 : 0);
+        if (location) {
+            assert.ok(rows[0].textContent.includes(`Author's Note — ${location}`));
+            assert.ok(rows[0].title.includes('Prepared outside-chat note.'));
+        }
+    }
+});
+
+test('a prepared note cannot leak through stopped, ended, superseded, changed, or cleaned scan contexts', async () => {
+    const invalidators = [
+        f => f.eventSource.emit('generation-stopped'),
+        f => f.eventSource.emit('generation-ended'),
+        f => f.eventSource.emit('generation', 'normal'),
+        f => f.switchChat({}, 'chat-b'),
+        async f => { await f.context.onClean(); await f.context.onActivate(); },
+    ];
+    for (const invalidate of invalidators) {
+        const f = fixture(true, 'alice', { worldInfoInfo: { group: false } });
+        f.context.extension_prompts[f.context.NOTE_MODULE_NAME] = { value: 'Cancelled scan note.', position: 1, depth: 2, role: 0 };
+        start(f);
+        complete(f, [activeEntry()]);
+        await invalidate(f);
+        f.activate([activeEntry()]);
+        f.setSetting('group', false);
+        assert.equal(elementsWithClass(f.panel, 'stwii--note').length, 0);
+        assert.ok(!f.panel.textContent.includes('Cancelled scan note.'));
+    }
+    const dry = fixture(true, 'alice', { worldInfoInfo: { group: false } });
+    dry.context.extension_prompts[dry.context.NOTE_MODULE_NAME] = { value: 'Dry scan note.', position: 1, depth: 2, role: 0 };
+    start(dry, true);
+    complete(dry, [activeEntry()], true);
+    dry.activate([activeEntry()]);
+    assert.equal(elementsWithClass(dry.panel, 'stwii--note').length, 0);
+});
+
+test('entry titles use keyword fallback for empty comments and stable case-insensitive sorting', () => {
+    for (const order of [false, true]) {
+        const f = fixture(true, 'alice', { worldInfoInfo: { order } });
+        f.activate([
+            activeEntry('Titles', 1, { comment: 'Alpha' }),
+            activeEntry('Titles', 2, { comment: 'ALPHA' }),
+            activeEntry('Titles', 3, { comment: '', key: ['Beta'] }),
+            activeEntry('Titles', 4, { comment: 'zebra' }),
+        ]);
+        assert.deepEqual(elementsWithClass(f.panel, 'stwii--title').map(element => element.textContent), ['Alpha', 'ALPHA', 'Beta', 'zebra']);
+        f.setSetting('order', !order);
+        assert.deepEqual(elementsWithClass(f.panel, 'stwii--title').map(element => element.textContent), ['Alpha', 'ALPHA', 'Beta', 'zebra']);
+    }
+});
+
+test('message excerpts retain prose between fenced blocks and omit undefined when no prose remains', () => {
+    const f = fixture(true, 'alice', { worldInfoInfo: { group: false } });
+    f.context.chat.push({ mes: ['```js', 'first code block', '```', 'Middle prose survives.', '```text', 'second code block', '```'].join('\n') });
+    f.activate([activeEntry()]);
+    assert.ok(elementsWithClass(f.panel, 'stwii--messages')[0].textContent.includes('Middle prose survives.'));
+    for (const message of ['```text\ncode only\n```', '   ', '<div></div>']) {
+        const empty = fixture(true, 'alice', { worldInfoInfo: { group: false } });
+        empty.context.chat.push({ mes: message });
+        empty.activate([activeEntry()]);
+        const excerpts = elementsWithClass(empty.panel, 'stwii--messages');
+        assert.equal(elementsWithClass(excerpts[0], 'stwii--first')[0].textContent, '');
+        assert.ok(!excerpts[0].textContent.includes('undefined'));
+        assert.ok(!excerpts[0].title.includes('undefined'));
+    }
+});
+
+test('the latest completed empty build and explicit zero count do not revive retained activation history', async () => {
+    for (const completedBuild of [true, false]) {
+        const f = fixture();
+        Object.assign(f.metadata, reportMetadata('Retained old entry'));
+        if (completedBuild) f.metadata.stwiiBuilds.push({ added: [], logs: [] });
+        else delete f.metadata.stwiiBuilds;
+        f.metadata.stwiiLastAddedCount = 0;
+        f.metadata.stwiiLastLoopCounts = [];
+        const report = await f.report();
+        assert.ok(!report.includes('Retained old entry'));
+        assert.ok(report.includes('Entries added to WI: 0'));
+    }
+});
+
+test('normal and early zero-entry scans clear the current report while dry zero-entry scans preserve it', async () => {
+    for (const early of [false, true]) {
+        const f = fixture();
+        const entry = activeEntry('Previous real entry');
+        start(f);
+        processing(f, entry, 'previous keyword');
+        commit(f, entry);
+        complete(f, [entry]);
+        f.activate([entry]);
+        const previousReport = await f.report();
+        start(f, true);
+        if (early) f.log('[WI] Found 0 world lore entries. Sorted by strategy');
+        else complete(f, [], true);
+        assert.equal(await f.report(), previousReport);
+        assert.deepEqual(f.triggered().map(value => value.world), ['Previous real entry']);
+        start(f);
+        if (early) f.log('[WI] Found 0 world lore entries. Sorted by strategy');
+        else complete(f, []);
+        const emptyReport = await f.report();
+        assert.ok(!emptyReport.includes('Previous real entry'));
+        assert.ok(emptyReport.includes('Entries added to WI: 0'));
+        assert.equal(f.metadata.stwiiLastAddedCount, 0);
+        assertEmptyPanel(f);
+    }
+});
+
+function renderedLoopEntries(f) {
+    const loops = new Map();
+    let current = null;
+    for (const child of f.popup.children) {
+        if (child.classes.has('stwii-report-subtitle') && /^Loop \d+$/.test(child.textContent)) {
+            current = child.textContent;
+            loops.set(current, []);
+        } else if (current && child.children.length && !child.classes.has('stwii-report-summary')) {
+            loops.get(current).push(...child.children.map(value => value.textContent));
+            current = null;
+        }
+    }
+    return loops;
+}
+
+test('historical loop fallback retains hidden and malformed source slots when assigning visible entries', async () => {
+    const f = fixture(false, 'alice');
+    const events = [
+        { world: '9Z hidden', uid: 1, primary: 'private' }, null,
+        { world: 'Visible loop two', uid: 2, primary: 'second' },
+        { world: 'Invalid UID', uid: -1 },
+        { world: 'Visible loop three', uid: 3, primary: 'third' },
+    ];
+    f.metadata.stwiiBuilds = [{ added: events, logs: [] }];
+    f.metadata.stwiiLastLoopCounts = [2, 1, 2];
+    const report = await f.report();
+    assert.ok(report.includes('Loop 1: 0 entries'));
+    assert.ok(report.includes('Loop 2: 1 entries'));
+    assert.ok(report.includes('Loop 3: 1 entries'));
+    const loops = renderedLoopEntries(f);
+    assert.ok(!loops.has('Loop 1'));
+    assert.ok(loops.get('Loop 2').join(' ').includes('Visible loop two'));
+    assert.ok(!loops.get('Loop 2').join(' ').includes('Visible loop three'));
+    assert.ok(loops.get('Loop 3').join(' ').includes('Visible loop three'));
+    assert.ok(!report.includes('9Z hidden'));
+    assert.ok(!report.includes('Invalid UID'));
+});
+
+test('malformed historical records, optional fields, logs, and loop counts cannot break report rendering', async () => {
+    const f = fixture();
+    f.metadata.stwiiBuilds = [{ added: [
+        null, 42, 'invalid', { world: 'Bad UID', uid: null }, { world: {}, uid: 1 },
+        { world: 'Valid event', uid: 7, comment: {}, primary: {}, secondary: [null, {}, 'valid secondary'], logic: {}, captureVersion: 2 },
+    ], logs: [null, {}, 42, '[WI] --- LOOP #1 START ---', '[WI] --- LOOP #1 RESULT ---'] }];
+    f.metadata.stwiiLastLoopCounts = [Infinity, -3, '6'];
+    const before = structuredClone(f.metadata);
+    const report = await f.report();
+    assert.ok(report.includes('Valid event'));
+    assert.ok(report.includes('valid secondary'));
+    assert.ok(report.includes('Entries added to WI: 1'));
+    assert.ok(!report.includes('[object Object]'));
+    assert.ok(!report.includes('Bad UID'));
+    assert.deepEqual(f.metadata, before);
+});
+
+test('literal no-keyword text retains its hits separately from uncaptured keywords', async () => {
+    const f = fixture();
+    f.metadata.stwiiBuilds = [{ added: [
+        { world: 'Literal keyword', uid: 1, primary: '(no keyword)', captureVersion: 2 },
+        { world: 'Literal keyword', uid: 1, primary: '(no keyword)', captureVersion: 2 },
+        { world: 'Uncaptured keyword', uid: 2, captureVersion: 2 },
+    ], logs: [] }];
+    const report = await f.report();
+    const table = elementsWithClass(f.popup, 'stwii-report-table')[0];
+    const rows = table.children.at(-1).children;
+    const literal = rows.find(row => row.children[0].textContent === '(no keyword)');
+    const uncaptured = rows.find(row => row.children[0].textContent === 'No keyword captured');
+    assert.ok(literal);
+    assert.ok(uncaptured);
+    assert.equal(literal.children[1].textContent, '2');
+    assert.equal(uncaptured.children[1].textContent, '1');
+    assert.ok(literal.textContent.includes('Literal keyword'));
+    assert.ok(!literal.textContent.includes('Uncaptured keyword'));
+    assert.ok(report.includes('Unique keywords: 2'));
+});
+
+test('an explicit latest zero count overrides a retained nonempty build', async () => {
+    const f = fixture();
+    f.metadata.stwiiBuilds = [{ added: [{ world: 'Older completed run', uid: 1, primary: 'old keyword', captureVersion: 2 }], logs: [] }];
+    f.metadata.stwiiLastAddedCount = 0;
+    const report = await f.report();
+    assert.ok(report.includes('Entries added to WI: 0'));
+    assert.ok(!report.includes('Older completed run'));
+    assert.ok(!report.includes('old keyword'));
 });

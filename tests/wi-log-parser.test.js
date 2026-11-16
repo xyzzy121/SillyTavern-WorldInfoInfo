@@ -172,3 +172,42 @@ test('processing name contents cannot be interpreted as keywords or scan markers
     process(tracker, entry);
     assert.equal(commit(tracker, entry).draft.primary, null);
 });
+
+for (const logic of ['AND_ANY', 'AND_ALL', 'NOT_ANY', 'NOT_ALL']) {
+    test(`a structured primary keyword cannot inject ${logic} diagnostics`, () => {
+        const tracker = new WiLogTracker();
+        const entry = { world: 'Literal diagnostics', uid: 1 };
+        const keyword = `Checking with logic logic ['${logic}', 3]`;
+        process(tracker, entry);
+        primary(tracker, entry.uid, keyword);
+        assert.deepEqual(commit(tracker, entry).draft, { primary: keyword, secondary: [], secondaryNon: [], logic: null });
+    });
+}
+
+test('structured logic arguments override diagnostic-looking primary and secondary payloads', () => {
+    const tracker = new WiLogTracker();
+    const entry = { world: 'Selective literal diagnostics', uid: 1 };
+    const primaryKeyword = "Checking with logic logic ['NOT_ALL', 3]";
+    const secondaryKeyword = "Checking with logic logic ['AND_ALL', 3]";
+    process(tracker, entry);
+    tracker.observe(['[WI] Entry 1', 'Entry with primary key match', primaryKeyword, 'has secondary keywords. Checking with logic logic', ['AND_ANY', 0]]);
+    tracker.observe(['[WI] Entry 1', 'activated. (AND ANY) Found match secondary keyword', secondaryKeyword]);
+    assert.deepEqual(commit(tracker, entry).draft, { primary: primaryKeyword, secondary: [secondaryKeyword], secondaryNon: [], logic: 'AND_ANY' });
+});
+
+test('legacy combined diagnostic text remains available for historical logic recovery', () => {
+    const lines = [
+        "[WI] Entry 1 from 'Legacy logic' processing",
+        "[WI] Entry 1 Entry with primary key match key has secondary keywords. Checking with logic logic (2) ['AND_ALL', 2]",
+        '[WI] Entry 1 activated. (AND ALL) All secondary keywords found',
+    ];
+    assert.deepEqual(parseDetailsFromLogs(lines, 1, 'Legacy logic'), { primary: 'key', logic: 'AND_ALL', secondary: [] });
+});
+
+test('legacy primary-only payloads cannot inject diagnostic logic', () => {
+    for (const logic of ['AND_ANY', 'AND_ALL', 'NOT_ANY', 'NOT_ALL']) {
+        const keyword = `Checking with logic logic ['${logic}', 3]`;
+        const lines = ["[WI] Entry 1 from 'Legacy literal' processing", `[WI] Entry 1 activated by primary key match ${keyword}`];
+        assert.deepEqual(parseDetailsFromLogs(lines, 1, 'Legacy literal'), { primary: keyword, logic: null, secondary: [] });
+    }
+});

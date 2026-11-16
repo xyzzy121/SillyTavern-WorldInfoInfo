@@ -1,5 +1,30 @@
 # Validation
 
+## Version 1.6.14 — report and activity-state corrections
+
+Validated on November 16, 2026.
+
+- All 102 tests pass, including 22 new regressions for badge timing, silent chat
+  switches, display-toggle snapshots, swipe handling, active Author's Note
+  context, stable sorting, message excerpts, empty scans, malformed report data,
+  historical loop attribution, and literal keyword/diagnostic collisions.
+- The latest empty completed scan, explicit zero count, and no-source early
+  return all produce an empty report. Dry runs preserve the last actual report.
+  Historical loop slices retain hidden/invalid source slots until filtering;
+  saved report data is normalized on read without rewriting it.
+- Runtime context checks are independent of cleanup generation. Delayed badge
+  animations cannot overwrite a newer count, and captured message text remains
+  stable through settings redraws. Prepared base-note snapshots survive the WI
+  completion log without re-evaluating macros or duplicating WI additions.
+- Isolated Chromium checks passed all six combinations of 320, 390, and 1280
+  pixel widths with native anchors and forced JavaScript placement. An open panel
+  grew from one entry to 50 while staying in view; delayed token labels also
+  resized without overflowing. Snapshot toggles, note placement, disabled and
+  non-chat notes, dry scans, code-fence excerpts, and stable ties passed with no
+  browser errors. A narrow-layout screenshot was visually inspected.
+- Syntax and whitespace checks pass. Validation used synthetic host data and
+  isolated browser pages; existing user chat data was not changed.
+
 ## Version 1.6.13 — extension data cleanup
 
 Validated on November 15, 2026.

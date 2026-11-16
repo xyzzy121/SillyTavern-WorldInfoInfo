@@ -52,9 +52,11 @@ function emptyDraft() {
 }
 
 export function captureDetails(draft, args) {
-    const text = logText(args).replace(entryPrefix, '').trimStart();
     const message = args[1];
     const value = args[2];
+    // Current logs keep diagnostic messages and keyword values separate. Never
+    // interpret keyword payloads as instructions about the entry's logic.
+    const text = typeof message === 'string' ? message : logText(args).replace(entryPrefix, '').trimStart();
     // Split arguments preserve keyword whitespace and punctuation exactly.
     if (message === 'activated by primary key match' || message === 'Entry with primary key match') {
         if (typeof value === 'string') draft.primary = value;
@@ -63,8 +65,9 @@ export function captureDetails(draft, args) {
             || text.match(/^Entry with primary key match\s+([\s\S]+?)\s+has secondary keywords/i);
         if (match) draft.primary = match[1].trim();
     }
-    const logicArray = args.find(arg => Array.isArray(arg) && /^(AND_ANY|AND_ALL|NOT_ANY|NOT_ALL)$/.test(arg[0]));
-    const logicText = text.match(/Checking with logic\s+logic(?:\s*\(\d+\))?\s*\[['"]?(AND_ANY|AND_ALL|NOT_ANY|NOT_ALL)/i);
+    const logicArray = message === 'Entry with primary key match'
+        ? args.slice(3).find(arg => Array.isArray(arg) && /^(AND_ANY|AND_ALL|NOT_ANY|NOT_ALL)$/.test(arg[0])) : null;
+    const logicText = text.match(/^(?:Entry with primary key match[\s\S]*has secondary keywords\.\s+|has secondary keywords\.\s+)?Checking with logic\s+logic(?:\s*\(\d+\))?\s*\[['"]?(AND_ANY|AND_ALL|NOT_ANY|NOT_ALL)/i);
     if (logicArray || logicText) draft.logic = logicArray?.[0] ?? logicText[1];
     const secondary = text.match(/^activated\.\s+\((AND ANY|AND ALL|NOT ANY|NOT ALL)\)/i);
     if (secondary) {

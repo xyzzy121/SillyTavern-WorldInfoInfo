@@ -22,6 +22,26 @@ Visibility and privacy
 
 ![report omits hidden books](https://github.com/aikohanasaki/imagehost/blob/main/wii-hiddenreport.png)
 
+## Activity and report corrections (1.6.14)
+
+Empty scans and latest activation totals of zero now produce an empty report
+instead of showing an older run. Historical loop attribution keeps hidden-entry
+slots separate until visibility filtering, and literal keywords remain distinct
+from synthetic activation reasons.
+
+The activity panel stays within the visible screen when new entries or completed
+token estimates change its size. Switching grouping or message-display settings
+uses the latest activation's chat snapshot. Alphabetical ties remain stable,
+blank titles use their displayed keyword fallback, and message previews preserve
+prose between separate code blocks.
+
+Author's Note context uses the host's active base note captured before World Info
+is appended, respecting disabled rounds and character-specific overrides. Chat
+notes and their World Info anchors use the active depth; notes before or after
+the story appear as labeled context rows. These rows describe insertion context,
+not the exact order or formatting of the final model prompt. Preview scans do
+not replace the displayed actual-generation context.
+
 ## Data cleanup (1.6.13)
 
 Requires SillyTavern 1.18.0 or newer. In **Manage Extensions**, use WorldInfo

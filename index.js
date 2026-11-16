@@ -1,6 +1,6 @@
 import { entryKey, normalizeEntryKey, parseEntryKey, parseDetailsFromLogs, WiLogTracker } from './wi-log-parser.js';
-import { chat, chat_metadata, event_types, eventSource, getCurrentChatId, isChatSaving, main_api, saveMetadata, saveSettingsDebounced } from '../../../../script.js';
-import { metadata_keys } from '../../../authors-note.js';
+import { chat, chat_metadata, event_types, eventSource, extension_prompts, extension_prompt_types, getCurrentChatId, isChatSaving, main_api, saveMetadata, saveSettingsDebounced } from '../../../../script.js';
+import { metadata_keys, NOTE_MODULE_NAME } from '../../../authors-note.js';
 import { extension_settings } from '../../../extensions.js';
 import { promptManager } from '../../../openai.js';
 import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
@@ -12,6 +12,7 @@ import { isAdmin, getCurrentUserHandle } from '../../../user.js';
 import { Popup, POPUP_TYPE } from '../../../popup.js';
 
 const STWII = (window.STWII ||= {});
+let reconcileActiveChat = null;
 STWII.MAX_ACTIVATION_EVENTS = STWII.MAX_ACTIVATION_EVENTS ?? 1000;
 STWII.MAX_BUILDS = STWII.MAX_BUILDS ?? 5;
 STWII.MAX_BUILD_LOGS = STWII.MAX_BUILD_LOGS ?? 2000;
@@ -104,8 +105,25 @@ const init = ()=>{
     if (window.STWII?.initialized) return;
     STWII.initialized = true;
     let generationType;
-    const onGenerationStarted = genType => { generationType = genType; };
+    let generationRevision = 0;
+    let pendingAuthorNote = null;
+    let currentAuthorNote = null;
+    let boundMetadata = chat_metadata;
+    let boundChatId = getCurrentChatId();
+    const onGenerationStarted = genType => {
+        ensureCurrentChatData();
+        generationType = genType;
+        generationRevision++;
+        pendingAuthorNote = null;
+    };
+    const onGenerationEnded = () => {
+        pendingAuthorNote = null;
+        generationType = undefined;
+        generationRevision++;
+    };
+    const generationEndEvents = [...new Set([event_types.GENERATION_ENDED, event_types.GENERATION_STOPPED].filter(Boolean))];
     eventSource.on(event_types.GENERATION_STARTED, onGenerationStarted);
+    for (const name of generationEndEvents) eventSource.on(name, onGenerationEnded);
     // One-time retention trimming on init
     try {
         if (Array.isArray(chat_metadata.stwiiActivationEvents) && chat_metadata.stwiiActivationEvents.length > STWII.MAX_ACTIVATION_EVENTS) {
@@ -505,36 +523,23 @@ const init = ()=>{
     let entries = [];
 
     let count = -1;
+    let badgeRevision = 0;
     const updateBadge = async(newEntries)=>{
         if (disposed) return;
-        if (count != newEntries.length) {
-            if (newEntries.length == 0) {
-                trigger.classList.add('stwii--badge-out');
-                await delay(510);
-                if (disposed) return;
-                trigger.setAttribute('data-stwii--badge-count', newEntries.length.toString());
-                trigger.classList.remove('stwii--badge-out');
-            } else if (count == 0) {
-                trigger.classList.add('stwii--badge-in');
-                trigger.setAttribute('data-stwii--badge-count', newEntries.length.toString());
-                await delay(510);
-                if (disposed) return;
-                trigger.classList.remove('stwii--badge-in');
-            } else {
-                trigger.setAttribute('data-stwii--badge-count', newEntries.length.toString());
-                trigger.classList.add('stwii--badge-bounce');
-                await delay(1010);
-                if (disposed) return;
-                trigger.classList.remove('stwii--badge-bounce');
-            }
-            count = newEntries.length;
-        } else if (new Set(newEntries).difference(new Set(entries)).size > 0) {
-            trigger.classList.add('stwii--badge-bounce');
-            await delay(1010);
-            if (disposed) return;
-            trigger.classList.remove('stwii--badge-bounce');
-        }
-        entries = newEntries;
+        const revision = ++badgeRevision;
+        const previousCount = count;
+        const previousEntries = new Set(entries);
+        const changed = count !== newEntries.length || newEntries.some(key => !previousEntries.has(key));
+        count = newEntries.length;
+        entries = [...newEntries];
+        trigger.setAttribute('data-stwii--badge-count', String(count));
+        trigger.classList.remove('stwii--badge-out', 'stwii--badge-in', 'stwii--badge-bounce');
+        if (!changed) return;
+        const animation = count === 0 ? 'stwii--badge-out' : previousCount === 0 ? 'stwii--badge-in' : 'stwii--badge-bounce';
+        trigger.classList.add(animation);
+        await delay(animation === 'stwii--badge-bounce' ? 1010 : 510);
+        if (disposed || revision !== badgeRevision) return;
+        trigger.classList.remove(animation);
     };
     let currentEntryList = [];
     let currentChat = [];
@@ -561,6 +566,7 @@ const init = ()=>{
         for (const { world, element } of tokenBookLabels) {
             element.textContent = isVisibleWorld(world) ? formatTokenCount(tokenCounts.get(world)) : '';
         }
+        schedulePlacement();
     }
 
     function createTokenLabel(world) {
@@ -609,6 +615,8 @@ const init = ()=>{
         tokenCounts = new Map();
         currentEntryList = [];
         currentChat = [];
+        currentAuthorNote = null;
+        pendingAuthorNote = null;
         updateBadge([]);
         updatePanel([], true);
     }
@@ -616,6 +624,12 @@ const init = ()=>{
     const onWorldInfoActivated = (entryList)=>{
         if (disposed) return;
         ensureCurrentChatData();
+        currentChat = chat.map(message => ({ ...message }));
+        if (generationType === 'swipe') currentChat.pop();
+        currentAuthorNote = pendingAuthorNote?.metadata === chat_metadata
+            && pendingAuthorNote.chatId === getCurrentChatId()
+            && pendingAuthorNote.revision === generationRevision ? pendingAuthorNote.note : null;
+        pendingAuthorNote = null;
         const messageCount = chat.filter(message => !message.is_system).length;
         // Keep display fields separate from entries shared with the host.
         const filtered = entryList.filter(e => e?.disable !== true).map(entry => ({
@@ -633,6 +647,7 @@ const init = ()=>{
 
 
     const updatePanel = (entryList, newChat = false)=>{
+        schedulePlacement();
         const isGrouped = extension_settings.worldInfoInfo?.group ?? true;
         const isOrdered = extension_settings.worldInfoInfo?.order ?? true;
         const isMes = extension_settings.worldInfoInfo?.mes ?? true;
@@ -673,10 +688,33 @@ const init = ()=>{
                 'WI Entries': [...entryList],
             };
         }
-        const depthPos = [world_info_position.ANBottom, world_info_position.ANTop, world_info_position.atDepth];
+        const getEntryTitle = entry => typeof entry.comment === 'string' && entry.comment.length
+            ? entry.comment : (Array.isArray(entry.key) ? entry.key.join(', ') : '');
+        const compareTitles = (a, b) => getEntryTitle(a).toLowerCase().localeCompare(getEntryTitle(b).toLowerCase());
+        const authorNoteText = typeof currentAuthorNote?.value === 'string' ? currentAuthorNote.value : '';
+        const authorNoteInChat = currentAuthorNote?.position === extension_prompt_types.IN_CHAT
+            && Number.isFinite(currentAuthorNote.depth);
+        const isAuthorNoteEntry = entry => entry.position === world_info_position.ANTop || entry.position === world_info_position.ANBottom;
+        const isDepthEntry = entry => entry.position === world_info_position.atDepth || (authorNoteInChat && isAuthorNoteEntry(entry));
+        if (!isGrouped && isOrdered && isMes && authorNoteText.length
+            && [extension_prompt_types.IN_PROMPT, extension_prompt_types.BEFORE_PROMPT].includes(currentAuthorNote?.position)) {
+            const location = currentAuthorNote.position === extension_prompt_types.BEFORE_PROMPT ? 'before story' : 'after story';
+            const note = document.createElement('div');
+            note.classList.add('stwii--entry', 'stwii--note', 'stwii--note-context');
+            note.title = `Author's Note — ${location}\n---\n${authorNoteText}`;
+            const icon = document.createElement('div');
+            icon.classList.add('stwii--strategy', 'fa-solid', 'fa-fw', 'fa-note-sticky');
+            const title = document.createElement('div');
+            title.classList.add('stwii--title');
+            title.textContent = `Author's Note — ${location}`;
+            note.append(icon, title);
+            panel.append(note);
+        }
         for (const [world, entries] of Object.entries(grouped)) {
             for (const e of entries) {
-                e.depth = e.position == world_info_position.atDepth ? e.depth : (chat_metadata[metadata_keys.depth] + (e.position == world_info_position.ANTop ? 0.1 : 0));
+                if (authorNoteInChat && isAuthorNoteEntry(e)) {
+                    e.depth = currentAuthorNote.depth + (e.position === world_info_position.ANTop ? 0.1 : 0);
+                }
             }
             const w = document.createElement('div'); {
                 w.classList.add('stwii--world');
@@ -712,8 +750,8 @@ const init = ()=>{
                 entries.sort((a,b)=>{
                     if (isOrdered) {
                         // order by strategy / depth / order
-                        const aDepthPos = depthPos.includes(a.position);
-                        const bDepthPos = depthPos.includes(b.position);
+                        const aDepthPos = isDepthEntry(a);
+                        const bDepthPos = isDepthEntry(b);
                         if (!aDepthPos && !bDepthPos && a.position !== b.position) return a.position - b.position;
                         if (aDepthPos && !bDepthPos) return 1;
                         if (!aDepthPos && bDepthPos) return -1;
@@ -721,61 +759,51 @@ const init = ()=>{
                         if (aDepthPos && bDepthPos && (a.depth ?? Number.MAX_SAFE_INTEGER) > (b.depth ?? Number.MAX_SAFE_INTEGER)) return -1;
                         if ((a.order ?? Number.MAX_SAFE_INTEGER) > (b.order ?? Number.MAX_SAFE_INTEGER)) return 1;
                         if ((a.order ?? Number.MAX_SAFE_INTEGER) < (b.order ?? Number.MAX_SAFE_INTEGER)) return -1;
-                        return (a.comment ?? a.key.join(', ')).toLowerCase().localeCompare((b.comment ?? b.key.join(', ')).toLowerCase());
+                        return compareTitles(a, b);
                     } else {
                         // order alphabetically
-                        return (a.comment?.length ? a.comment : a.key.join(', '))
-                            .toLowerCase()
-                            .localeCompare(b.comment?.length ? b.comment : b.key.join(', '))
-                        ;
+                        return compareTitles(a, b);
                     }
                 });
                 if (!isGrouped && isOrdered && isMes) {
-                    const an = chat_metadata[metadata_keys.prompt];
-                    const ad = chat_metadata[metadata_keys.depth];
-                    if (an?.length) {
-                        const idx = entries.findIndex(e=>depthPos.includes(e.position) && e.depth <= ad);
-                        entries.splice(idx, 0, {
+                    if (authorNoteInChat && authorNoteText.length) {
+                        const ad = currentAuthorNote.depth;
+                        const idx = entries.findIndex(e=>isDepthEntry(e) && e.depth <= ad);
+                        entries.splice(idx < 0 ? entries.length : idx, 0, {
                             type: 'note',
                             position: world_info_position.ANBottom,
                             depth: ad,
-                            text: an,
+                            text: authorNoteText,
                         });
                     }
-                    if (newChat) {
-                        currentChat = [...chat];
-                        if (generationType == 'swipe') currentChat.pop();
-                    }
                     const segmenter = new Intl.Segmenter('en', { granularity:'sentence' });
+                    const summarizeMessages = messages => {
+                        const text = messages
+                            .map(message => typeof message?.mes === 'string' ? message.mes : '')
+                            .map(text => text.replace(/```[\s\S]*?```/g, '').replace(/<[^>]+?>/g, '').trim())
+                            .filter(text => text.length)
+                            .join('\n');
+                        const sentences = [...segmenter.segment(text)].map(sentence => sentence.segment.trim());
+                        return { first: sentences.at(0) ?? '', last: sentences.length > 1 ? sentences.at(-1) : null };
+                    };
                     let currentDepth = currentChat.length - 1;
                     let isDumped = false;
                     for (let i = entries.length - 1; i >= -1; i--) {
                         if (i < 0 && currentDepth < 0) continue;
                         if (isDumped) continue;
-                        if ((i < 0 && currentDepth >= 0) || !depthPos.includes(entries[i].position)) {
+                        if ((i < 0 && currentDepth >= 0) || !isDepthEntry(entries[i])) {
                             // anything not @D is considered as "before chat"
                             isDumped = true;
                             const depth = -1;
                             const mesList = currentChat.slice(depth + 1, currentDepth + 1);
-                            const text = mesList
-                                .map(it=>it.mes)
-                                .map(it=>it
-                                    .replace(/```.+```/gs, '')
-                                    .replace(/<[^>]+?>/g, '')
-                                    .trim()
-                                    ,
-                                )
-                                .filter(it=>it.length)
-                                .join('\n')
-                            ;
-                            const sentences = [...segmenter.segment(text)].map(it=>it.segment.trim());
+                            const excerpt = summarizeMessages(mesList);
                             entries.splice(i + 1, 0, {
                                 type: 'mes',
                                 count: mesList.length,
                                 from: depth + 1,
                                 to: currentDepth,
-                                first: sentences.at(0),
-                                last: sentences.length > 1 ? sentences.at(-1) : null,
+                                first: excerpt.first,
+                                last: excerpt.last,
                             });
                             currentDepth = -1;
                             continue;
@@ -785,25 +813,14 @@ const init = ()=>{
                         depth = Math.ceil(depth);
                         if (depth == currentDepth) continue;
                         const mesList = currentChat.slice(depth + 1, currentDepth + 1);
-                        const text = mesList
-                            .map(it=>it.mes)
-                            .map(it=>it
-                                .replace(/```.+```/gs, '')
-                                .replace(/<[^>]+?>/g, '')
-                                .trim()
-                                ,
-                            )
-                            .filter(it=>it.length)
-                            .join('\n')
-                        ;
-                        const sentences = [...segmenter.segment(text)].map(it=>it.segment.trim());
+                        const excerpt = summarizeMessages(mesList);
                         entries.splice(i + 1, 0, {
                             type: 'mes',
                             count: mesList.length,
                             from: depth + 1,
                             to: currentDepth,
-                            first: sentences.at(0),
-                            last: sentences.length > 1 ? sentences.at(-1) : null,
+                            first: excerpt.first,
+                            last: excerpt.last,
                         });
                         currentDepth = depth;
                     }
@@ -833,8 +850,8 @@ const init = ()=>{
                         const title = document.createElement('div'); {
                             title.classList.add('stwii--title');
                             if (entry.type == 'wi') {
-                                title.textContent = entry.comment?.length ? entry.comment : entry.key.join(', ');
-                                e.title += `[${entry.world}] ${entry.comment?.length ? entry.comment : entry.key.join(', ')}\n---\n${entry.content}`;
+                                title.textContent = getEntryTitle(entry);
+                                e.title += `[${entry.world}] ${getEntryTitle(entry)}\n---\n${entry.content}`;
                             } else if (entry.type == 'mes') {
                                 const first = document.createElement('div'); {
                                     first.classList.add('stwii--first');
@@ -984,13 +1001,18 @@ function endBuildSession() {
         stwiiCurrentLoopEventIds = null;
         stwiiActiveLoopIndex = -1;
         stwiiDryRunActive = false;
+        generationType = undefined;
+        generationRevision++;
         STWII.currentRunId = null;
         clearActiveEntries();
     };
     function ensureCurrentChatData() {
         if (disposed) return false;
+        const contextChanged = boundMetadata !== chat_metadata || boundChatId !== getCurrentChatId();
         const cleanup = prepareChatCleanup();
-        if (!cleanup) return false;
+        if (!contextChanged && !cleanup) return false;
+        boundMetadata = chat_metadata;
+        boundChatId = getCurrentChatId();
         resetCapture();
         void persistChatCleanup(cleanup).catch(error => console.warn('[WorldInfo Info] Could not save chat cleanup', error));
         return true;
@@ -999,6 +1021,7 @@ function endBuildSession() {
         if (disposed) return;
         if (!ensureCurrentChatData()) resetCapture();
     };
+    reconcileActiveChat = ensureCurrentChatData;
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
 
     // The host has no entry-keyword event, so observe its WI diagnostics while
@@ -1014,6 +1037,13 @@ function endBuildSession() {
         const isDone = /^\[WI\]\s+--- DONE(?: \(DRY RUN\))? ---/.test(first);
         if (isStart) {
             stwiiDryRunActive = first.includes('(DRY RUN)');
+            if (!stwiiDryRunActive) {
+                const note = extension_prompts[NOTE_MODULE_NAME];
+                pendingAuthorNote = {
+                    metadata: chat_metadata, chatId: getCurrentChatId(), revision: generationRevision,
+                    note: note ? { value: note.value, position: note.position, depth: note.depth, role: note.role } : null,
+                };
+            }
             stwiiCurrentLoopCounts = [];
             stwiiCurrentLoopEntryIds = [];
             stwiiCurrentLoopEventIds = [];
@@ -1066,7 +1096,21 @@ function endBuildSession() {
             endBuildSession();
             stwiiDryRunActive = false;
         }
-        if (!stwiiDryRunActive && /^\[WI\] (?:Found 0 world lore entries\. Sorted by strategy|Adding 0 entries to prompt)/.test(first)) {
+        if (!stwiiDryRunActive && /^\[WI\] Found 0 world lore entries\. Sorted by strategy/.test(first)) {
+            // The host returns here without BUILDING PROMPT or DONE.
+            if (!stwiiCurrentBuild) startBuildSession();
+            stwiiCurrentBuild.added = [];
+            stwiiCurrentLoopCounts = [];
+            stwiiCurrentLoopEntryIds = [];
+            stwiiCurrentLoopEventIds = [];
+            stwiiActiveLoopIndex = -1;
+            chat_metadata.stwiiLastAddedCount = 0;
+            chat_metadata.stwiiLastLoopCounts = [];
+            chat_metadata.stwiiLastLoopEntryIds = [];
+            logTracker.reset();
+            endBuildSession();
+            clearActiveEntries();
+        } else if (!stwiiDryRunActive && /^\[WI\] Adding 0 entries to prompt/.test(first)) {
             clearActiveEntries();
         }
     }
@@ -1102,9 +1146,11 @@ window.STWII.destroy = function() {
     visualViewport?.removeEventListener('resize', onViewportChange);
     visualViewport?.removeEventListener('scroll', onViewportChange);
     eventSource.removeListener(event_types.GENERATION_STARTED, onGenerationStarted);
+    for (const name of generationEndEvents) eventSource.removeListener(name, onGenerationEnded);
     eventSource.removeListener(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.removeListener(event_types.WORLD_INFO_ACTIVATED, onWorldInfoActivated);
     resetCapture();
+    if (reconcileActiveChat === ensureCurrentChatData) reconcileActiveChat = null;
     try { window.STWII.unpatchConsole?.(); } catch {}
     try {
         const t = window.STWII.trigger;
@@ -1145,63 +1191,61 @@ window.STWII.destroy = function() {
         callback: async () => {
             if (disposed) return 'WorldInfo Info is inactive.';
             ensureCurrentChatData();
-            // Prefer last complete build session; fallback to the last "Adding N entries" window; final fallback: all activation events
-            let events = [];
-            const hasBuilds = Array.isArray(chat_metadata.stwiiBuilds) && chat_metadata.stwiiBuilds.length;
-            if (hasBuilds && Array.isArray(chat_metadata.stwiiBuilds.at(-1)?.added) && chat_metadata.stwiiBuilds.at(-1).added.length) {
-                events = chat_metadata.stwiiBuilds.at(-1).added;
+            const readCount = value => {
+                if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null;
+                const number = Number(value);
+                return Number.isSafeInteger(number) && number >= 0 ? number : null;
+            };
+            const lastBuild = Array.isArray(chat_metadata.stwiiBuilds) ? chat_metadata.stwiiBuilds.at(-1) : null;
+            // A completed empty build and an explicit latest count of zero are
+            // authoritative. Neither should resurrect an older scan's events.
+            let rawEvents;
+            const latestCount = readCount(chat_metadata.stwiiLastAddedCount);
+            if (latestCount === 0) {
+                rawEvents = [];
+            } else if (Array.isArray(lastBuild?.added)) {
+                rawEvents = lastBuild.added;
             } else {
                 const all = Array.isArray(chat_metadata.stwiiActivationEvents) ? chat_metadata.stwiiActivationEvents : [];
-                const n = Number(chat_metadata.stwiiLastAddedCount);
-                if (Number.isFinite(n) && n > 0 && all.length >= n) {
-                    events = all.slice(-n);
-                } else {
-                    events = all;
-                }
+                const n = latestCount;
+                rawEvents = n === 0 ? [] : n !== null && all.length >= n ? all.slice(-n) : all;
             }
 
-            // Hide events from hidden lorebooks for non-admins (same rules as panel)
-            const adminBypass = isAdmin();
-
-            // Panel-only per-user visibility for Z- lorebooks.
-            // - Exempt "9Z Universal Commands" (visible to everyone)
-            // - Z-<handle>-* is visible only to matching user (admins see all)
-            // - Other 9Z remain hidden for non-admins
-            const norm = (s) => (typeof s === 'string' ? s : '').trim();
-
-            // Extract single handle after "Z-", e.g. "Z-alice-..." => "alice"
-            // Allows "Z-alice" (no trailing dash) as well.
-            const extractZHandle = (world) => {
-                const m = norm(world).match(/^Z-([^-\s]+)(?:-|$)/);
-                return m ? m[1] : null;
-            };
-
-            // Provided by the host app; fallback to empty if unavailable.
-            const currentHandle = (typeof getCurrentUserHandle === 'function' ? getCurrentUserHandle() : '')
-                .trim();
-
-            const isHiddenWorld = (w)=> {
-                const s = norm(w);
-                if (s === '9Z Universal Commands') return false; // exemption
-
-                // Per-user visibility for Z- lorebooks:
-                const h = extractZHandle(s);
-                if (h) {
-                    // Hide if the embedded handle does not match the current user
-                    return h !== currentHandle;
+            const isVisibleWorld = getWorldVisibilityFilter();
+            const isKeyword = value => typeof value === 'string' && value.length > 0;
+            // Preserve every raw slot until historical loop slices are made.
+            // Invalid or hidden records must not shift later entries into an
+            // earlier loop. Normalized copies also leave saved metadata intact.
+            const eventSlots = rawEvents.map(event => {
+                if (!event || typeof event !== 'object' || Array.isArray(event)
+                    || typeof event.world !== 'string' || readCount(event.uid) === null) return null;
+                return {
+                    ...event,
+                    comment: typeof event.comment === 'string' ? event.comment : '',
+                    primary: isKeyword(event.primary) ? event.primary : null,
+                    secondary: Array.isArray(event.secondary) ? event.secondary.filter(isKeyword) : [],
+                    logic: typeof event.logic === 'string' ? event.logic : null,
+                };
+            });
+            const isVisibleEvent = event => event !== null && isVisibleWorld(event.world);
+            const events = eventSlots.filter(isVisibleEvent);
+            const loops = Array.isArray(chat_metadata.stwiiLastLoopCounts)
+                ? chat_metadata.stwiiLastLoopCounts.map(value => readCount(value) ?? 0) : [];
+            const idsByLoop = Array.isArray(chat_metadata.stwiiLastLoopEntryIds) ? chat_metadata.stwiiLastLoopEntryIds : null;
+            const eventsById = new Map(events.map(event => [entryKey(event.world, event.uid), event]));
+            let offset = 0;
+            const loopEvents = loops.map((count, index) => {
+                const start = offset;
+                offset = Math.min(eventSlots.length, offset + count);
+                if (Array.isArray(idsByLoop?.[index])) {
+                    const ids = new Set(idsByLoop[index].map(normalizeEntryKey).filter(Boolean));
+                    return [...ids].map(id => eventsById.get(id)).filter(Boolean);
                 }
-
-                // Keep other 9Z hidden for non-admins
-                return s.startsWith('9Z');
-            };
-
-            if (!adminBypass) {
-                events = events.filter(ev => !isHiddenWorld(ev.world));
-            }
+                return eventSlots.slice(start, offset).filter(isVisibleEvent);
+            });
 
             // Build keyword overrides from build logs (diagnostic parsing per loop)
-            const lastBuild = (Array.isArray(chat_metadata.stwiiBuilds) && chat_metadata.stwiiBuilds.length) ? chat_metadata.stwiiBuilds.at(-1) : null;
-            const logLines = Array.isArray(lastBuild?.logs) ? lastBuild.logs : [];
+            const logLines = Array.isArray(lastBuild?.logs) ? lastBuild.logs.map(line => typeof line === 'string' ? line : '') : [];
             const loopRanges = [];
             if (logLines.length) {
                 for (let i = 0; i < logLines.length; i++) {
@@ -1217,7 +1261,7 @@ window.STWII.destroy = function() {
                     }
                 }
             }
-            const idsByLoopDiag = Array.isArray(chat_metadata.stwiiLastLoopEntryIds) ? chat_metadata.stwiiLastLoopEntryIds : null;
+            const idsByLoopDiag = idsByLoop;
             const overrideById = new Map();
             for (let i = 0; i < (idsByLoopDiag?.length ?? 0); i++) {
                 if (!Array.isArray(idsByLoopDiag[i])) continue;
@@ -1246,6 +1290,11 @@ window.STWII.destroy = function() {
                 return `${e.world}:${e.uid}${c ? ` - ${c}` : ''}`;
             };
             const FORCE_ACTIVATED_KEYWORD = '(force activated)';
+            const NO_KEYWORD_LABEL = 'No keyword captured';
+            const NO_KEYWORD = Symbol('missing keyword');
+            const FORCE_ACTIVATED = Symbol('force activation');
+            const keywordLabel = keyword => keyword === NO_KEYWORD ? NO_KEYWORD_LABEL
+                : keyword === FORCE_ACTIVATED ? FORCE_ACTIVATED_KEYWORD : keyword;
             const isForceActivatedEvent = (ev, primaryKw = null, secondaryKws = []) => {
                 if (!ev || ev.constant === true) return false;
                 if (ev.logic === 'FORCE_ACTIVATE' || ev.reason === 'force_activate') return true;
@@ -1254,9 +1303,9 @@ window.STWII.destroy = function() {
                 return ev.reason === 'vector' && !hasPrimary && !hasSecondary;
             };
 
-            // Track entries that had explicit keywords and those that were primary-only
+            // Synthetic reasons have separate identities from literal keyword
+            // text, even if a lorebook uses the same displayed phrase as a key.
             const entriesWithKeywords = new Set();
-            const primaryOnlyEntries = new Set();
 
             if (events.length) {
                 for (const ev of events) {
@@ -1265,7 +1314,7 @@ window.STWII.destroy = function() {
                     const primaryUse = ov && ov.primary ? ov.primary : (ev.primary || null);
                     const secondaryUse = ov && Array.isArray(ov.secondary) ? ov.secondary : (Array.isArray(ev.secondary) ? ev.secondary : []);
                     const kws = isForceActivatedEvent(ev, primaryUse, secondaryUse)
-                        ? [FORCE_ACTIVATED_KEYWORD]
+                        ? [FORCE_ACTIVATED]
                         : []
                             .concat(primaryUse ? [primaryUse] : [])
                             .concat(secondaryUse);
@@ -1273,13 +1322,12 @@ window.STWII.destroy = function() {
                     if (kws.length > 0) {
                         entriesWithKeywords.add(entryIdent);
                     } else if (ev.constant !== true) {
-                        primaryOnlyEntries.add(entryIdent);
                         // Ensure at least placeholder contributes if somehow missing and not a constant activation
-                        kws.push('(no keyword)');
+                        kws.push(NO_KEYWORD);
                     }
 
                     for (const kw of kws) {
-                        if (!freq.has(kw)) freq.set(kw, { count: 0, entries: new Set() });
+                        if (!freq.has(kw)) freq.set(kw, { label: keywordLabel(kw), count: 0, entries: new Set() });
                         const rec = freq.get(kw);
                         rec.count += 1;
                         rec.entries.add(entryIdent);
@@ -1287,15 +1335,17 @@ window.STWII.destroy = function() {
                 }
             }
 
-            // Remove from "(no keyword)" any entries that also appeared with explicit keywords, and align its count
-            if (freq.has('(no keyword)')) {
-                const p = freq.get('(no keyword)');
+            // Remove only synthetic missing-keyword placeholders when the same
+            // entry also has an explicitly captured keyword in older history.
+            if (freq.has(NO_KEYWORD)) {
+                const p = freq.get(NO_KEYWORD);
                 const filtered = new Set([...p.entries].filter(e => !entriesWithKeywords.has(e)));
                 p.entries = filtered;
                 p.count = filtered.size;
+                if (p.count === 0) freq.delete(NO_KEYWORD);
             }
 
-            const sorted = [...freq.entries()].sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]));
+            const sorted = [...freq.entries()].sort((a, b) => b[1].count - a[1].count || a[1].label.localeCompare(b[1].label));
 
             // Build popup content with classes (no inline styles)
             const container = document.createElement('div');
@@ -1309,36 +1359,16 @@ window.STWII.destroy = function() {
             const summary = document.createElement('div');
             summary.classList.add('stwii-report-summary');
             const addedCount = events.length;
-            summary.textContent = events.length
-                ? `Entries added to WI: ${addedCount} • Unique keywords: ${sorted.length}`
-                : 'No activation events captured yet.';
+            summary.textContent = `Entries added to WI: ${addedCount} • Unique keywords: ${sorted.length}`;
             container.append(summary);
 
             // Loop breakdown (from latest non-dry run)
             // Show counts after applying hidden-book filtering
-            const loops = Array.isArray(chat_metadata.stwiiLastLoopCounts) ? chat_metadata.stwiiLastLoopCounts : [];
             if (loops.length > 0) {
                 const loopDiv = document.createElement('div');
                 loopDiv.classList.add('stwii-report-summary');
 
-                const idsByLoop = Array.isArray(chat_metadata.stwiiLastLoopEntryIds) ? chat_metadata.stwiiLastLoopEntryIds : null;
-                const validIds = new Set(events.map(ev => entryKey(ev.world, ev.uid)));
-
-                const pieces = loops.map((n, i) => {
-                    let shown = Number.isFinite(n) ? n : 0;
-
-                    if (idsByLoop && Array.isArray(idsByLoop[i])) {
-                        // Use precise ID mapping when available, then filter by visible events
-                        shown = idsByLoop[i].filter(id => validIds.has(normalizeEntryKey(id))).length;
-                    } else {
-                        // Fallback approximation: slice by original loop sizes but count only visible events in that range
-                        const start = loops.slice(0, i).reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0);
-                        const end = start + (Number.isFinite(n) ? n : 0);
-                        shown = events.slice(start, end).length;
-                    }
-
-                    return `Loop ${i + 1}: ${shown} entries`;
-                });
+                const pieces = loopEvents.map((list, i) => `Loop ${i + 1}: ${list.length} entries`);
 
                 loopDiv.textContent = pieces.join(' • ');
                 container.append(loopDiv);
@@ -1365,11 +1395,11 @@ window.STWII.destroy = function() {
                 table.append(thead);
 
                 const tbody = document.createElement('tbody');
-                for (const [kw, rec] of sorted) {
+                for (const [, rec] of sorted) {
                     const row = document.createElement('tr');
 
                     const keywordCell = document.createElement('td');
-                    keywordCell.textContent = kw;
+                    keywordCell.textContent = rec.label;
                     row.append(keywordCell);
 
                     const hitsCell = document.createElement('td');
@@ -1404,32 +1434,14 @@ window.STWII.destroy = function() {
 
             // Per-loop sections (list entries by loop using last non-dry-run loop counts)
             (function renderLoops() {
-                const loops = Array.isArray(chat_metadata.stwiiLastLoopCounts) ? chat_metadata.stwiiLastLoopCounts : [];
-                if (!Array.isArray(loops) || loops.length === 0) return;
-
-                const total = loops.reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0);
-                if (!Number.isFinite(total) || total <= 0) return;
-
-                let offset = 0;
-                for (let i = 0; i < loops.length; i++) {
-                    const cnt = Number(loops[i]);
-                    if (!Number.isFinite(cnt) || cnt <= 0) continue;
+                for (let i = 0; i < loopEvents.length; i++) {
+                    const list = loopEvents[i];
+                    if (list.length === 0) continue;
 
                     const header = document.createElement('div');
                     header.classList.add('stwii-report-subtitle');
                     header.textContent = `Loop ${i + 1}`;
                     container.append(header);
-
-                    let list = [];
-                    const idsByLoop = Array.isArray(chat_metadata.stwiiLastLoopEntryIds) ? chat_metadata.stwiiLastLoopEntryIds : null;
-                    if (idsByLoop && Array.isArray(idsByLoop[i])) {
-                        const byId = new Map(events.map(ev => [entryKey(ev.world, ev.uid), ev]));
-                        list = idsByLoop[i].map(id => byId.get(normalizeEntryKey(id))).filter(Boolean);
-                    } else {
-                        const start = offset;
-                        const end = Math.min(events.length, start + (Number.isFinite(cnt) ? cnt : 0));
-                        list = start < end ? events.slice(start, end) : [];
-                    }
 
                     const ul = document.createElement('ul');
                     for (const ev of list) {
@@ -1457,7 +1469,8 @@ window.STWII.destroy = function() {
                             NOT_ANY: 'NOT ANY',
                             NOT_ALL: 'NOT ALL',
                         };
-                        const op = ov2 && ov2.logic ? logicMap[ov2.logic] ?? null : (ev && ev.logic ? logicMap[ev.logic] ?? null : null);
+                        const logic = ov2?.logic ?? ev.logic;
+                        const op = Object.hasOwn(logicMap, logic) ? logicMap[logic] : null;
 
                         const prim = primaryKw;
                         // Deduplicate if primary also appears among secondaries (case-insensitive)
@@ -1485,7 +1498,7 @@ window.STWII.destroy = function() {
                             }
                         } else {
                             // No captured primary or secondary keywords
-                            kwText = ' (no keyword)';
+                            kwText = ` (${NO_KEYWORD_LABEL})`;
                         }
 
                             if (kwText) {
@@ -1505,8 +1518,6 @@ window.STWII.destroy = function() {
                     spacer.classList.add('stwii-report-summary');
                     spacer.textContent = '';
                     container.append(spacer);
-
-                    offset += cnt;
                 }
             })();
 
@@ -1528,6 +1539,7 @@ window.STWII.destroy = function() {
 export function onActivate() {
     const cleanup = prepareChatCleanup();
     if (cleanup && STWII.initialized) STWII.destroy?.();
+    if (STWII.initialized) reconcileActiveChat?.();
     init();
     return persistChatCleanup(cleanup).catch(error => console.warn('[WorldInfo Info] Could not save chat cleanup', error));
 }
