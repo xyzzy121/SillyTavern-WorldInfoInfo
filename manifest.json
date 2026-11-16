@@ -6,7 +6,12 @@
     "js": "index.js",
     "css": "style.css",
     "author": "aikohanasaki",
-    "version": "1.6.12",
+    "version": "1.6.13",
+    "minimum_client_version": "1.18.0",
+    "hooks": {
+        "activate": "onActivate",
+        "clean": "onClean"
+    },
     "homePage": "https://github.com/aikohanasaki/SillyTavern-WorldInfoInfo",
     "description": "Display world information such as title, lorebook, and activation strategy in the chat interface."
 }

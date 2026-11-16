@@ -101,12 +101,15 @@ class Element {
 
 function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokenizer = async text => text.length, view = {}) {
     const commands = {};
-    const metadata = {};
+    const initialMetadata = view.metadata ?? {};
     const eventSource = new EventEmitter();
     const consoleCalls = [];
     const tokenCalls = [];
     let popup = null;
     let saves = 0;
+    let currentChatId = view.chatId === undefined ? 'chat-a' : view.chatId;
+    let uuidCount = 0;
+    const metadataSaves = [];
     const window = eventTarget({ innerWidth: view.width ?? 390, innerHeight: view.height ?? 844 });
     if (view.visualViewport) window.visualViewport = eventTarget({ ...view.visualViewport });
     const frames = new Map();
@@ -127,18 +130,26 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
     Object.assign(window, { getComputedStyle, requestAnimationFrame, cancelAnimationFrame });
     const context = {
         ...parser,
-        console: { debug: (...args) => consoleCalls.push(args), log: (...args) => consoleCalls.push(args) },
+        console: Object.fromEntries(['debug', 'log', 'warn', 'error'].map(name => [name, (...args) => consoleCalls.push(args)])),
         window,
         CSS: { supports: () => view.anchors ?? false },
         document,
         getComputedStyle,
-        chat: [], chat_metadata: metadata, main_api: 'openai',
+        chat: [], chat_metadata: initialMetadata, main_api: 'openai',
         extension_settings: extensionSettings,
         metadata_keys: { depth: 'noteDepth', prompt: 'notePrompt' },
         world_info_position: { before: 0, after: 1, ANTop: 2, ANBottom: 3, atDepth: 4, EMTop: 5, EMBottom: 6 },
         event_types: { GENERATION_STARTED: 'generation', CHAT_CHANGED: 'chat', WORLD_INFO_ACTIVATED: 'activated' },
         eventSource,
         saveSettingsDebounced() { saves++; },
+        getCurrentChatId: () => currentChatId,
+        isChatSaving: view.isChatSaving ?? false,
+        saveMetadata() {
+            const snapshot = { chatId: currentChatId, metadata: structuredClone(context.chat_metadata) };
+            metadataSaves.push(snapshot);
+            return view.saveMetadata?.(snapshot) ?? Promise.resolve();
+        },
+        uuidv4: () => `00000000-0000-4000-8000-${String(++uuidCount).padStart(12, '0')}`,
         isAdmin: () => admin,
         getCurrentUserHandle: () => handle,
         getTokenCountAsync(...args) { tokenCalls.push(args); return tokenizer(...args); },
@@ -153,10 +164,21 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
         setTimeout(callback) { const id = ++nextCallbackId; timers.set(id, callback); return id; },
         clearTimeout(id) { timers.delete(id); },
     };
-    const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8').replace(/^import .+;\r?\n/gm, '');
+    const originalDebug = context.console.debug;
+    const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+        .replace(/^import .+;\r?\n/gm, '').replace(/^export /gm, '');
     runInNewContext(source, context);
+    const ready = view.activate === false ? undefined : context.onActivate();
     return {
-        context, metadata, eventSource, consoleCalls, commands, tokenCalls,
+        context, eventSource, consoleCalls, commands, tokenCalls, metadataSaves, ready, originalDebug,
+        get metadata() { return context.chat_metadata; },
+        get chatId() { return currentChatId; },
+        setChatSaving(value) { context.isChatSaving = value; },
+        switchChat(metadata, chatId, emit = true) {
+            context.chat_metadata = metadata;
+            currentChatId = chatId;
+            if (emit) eventSource.emit('chat');
+        },
         get panel() { return context.window.STWII.panel; },
         activate(entries) { return eventSource.listeners('activated')[0](entries); },
         triggered() { return JSON.parse(commands['wi-triggered'].callback()); },
@@ -220,6 +242,309 @@ function assertEmptyPanel(f) {
     assert.ok(f.panel.textContent.includes('No active entries'));
     assert.equal(elementsWithClass(f.panel, 'stwii--entry').length, 0);
 }
+
+const reportKeys = ['stwiiBuilds', 'stwiiActivationEvents', 'stwiiLastLoopCounts', 'stwiiLastLoopEntryIds', 'stwiiLastAddedCount'];
+
+function reportMetadata(world = 'Old lorebook') {
+    const event = { world, uid: 1, primary: 'stale keyword', runId: 1, captureVersion: 2 };
+    return {
+        stwiiBuilds: [{ runId: 1, added: [event], logs: [] }],
+        stwiiActivationEvents: [event],
+        stwiiLastLoopCounts: [1],
+        stwiiLastLoopEntryIds: [[parser.entryKey(world, 1)]],
+        stwiiLastAddedCount: 1,
+    };
+}
+
+function assertReportsRemoved(metadata) {
+    for (const key of reportKeys) assert.ok(!Object.hasOwn(metadata, key), `${key} must be removed`);
+}
+
+test('manifest lifecycle hooks are public exports and disabled imports create no runtime', async () => {
+    const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+    const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+    assert.equal(manifest.hooks.activate, 'onActivate');
+    assert.equal(manifest.hooks.clean, 'onClean');
+    for (const name of [manifest.hooks.activate, manifest.hooks.clean]) assert.match(source, new RegExp(`export (?:async )?function ${name}\\b`));
+    const f = fixture(true, 'alice', {}, undefined, { activate: false });
+    assert.equal(typeof f.context.onActivate, 'function');
+    assert.equal(typeof f.context.onClean, 'function');
+    assert.equal(f.context.document.body.children.length, 0);
+    assert.equal(f.eventSource.eventNames().length, 0);
+    assert.equal(f.context.console.debug, f.originalDebug);
+    assert.deepEqual(Object.keys(f.commands), []);
+    f.log('[WI] --- START WI SCAN ---');
+    assert.deepEqual(f.metadata, {});
+    await f.context.onClean();
+    assert.equal(f.context.document.body.children.length, 0);
+    assert.equal(f.eventSource.eventNames().length, 0);
+});
+
+test('clean removes owned settings and all report keys while preserving host and other extension data', async () => {
+    const timed = { sticky: { 'Host book.1': { end: 8 } } };
+    const otherMetadata = { enabled: true };
+    const metadata = { ...reportMetadata(), timedWorldInfo: timed, otherExtension: otherMetadata, noteDepth: 4, notePrompt: 'Keep note' };
+    const otherSettings = { value: 'keep' };
+    const settings = { worldInfoInfo: { group: false, drag: true, triggerPos: { left: 20, top: 30 }, custom: 'remove' }, otherExtension: otherSettings };
+    const f = fixture(true, 'alice', settings, undefined, { metadata });
+    await f.ready;
+    f.context.chat.push({ mes: 'Preserve this user message' }, { mes: 'Preserve this reply' });
+    const messages = structuredClone(f.context.chat);
+    await f.context.onClean();
+    assertReportsRemoved(metadata);
+    assert.equal(metadata.timedWorldInfo, timed);
+    assert.equal(metadata.otherExtension, otherMetadata);
+    assert.equal(metadata.noteDepth, 4);
+    assert.equal(metadata.notePrompt, 'Keep note');
+    assert.deepEqual(f.context.chat, messages);
+    assert.equal(settings.otherExtension, otherSettings);
+    assert.deepEqual(Object.keys(settings.worldInfoInfo), ['cleanupGeneration']);
+    const generation = settings.worldInfoInfo.cleanupGeneration;
+    assert.match(generation, /^[0-9a-f-]{36}$/);
+    assert.equal(metadata.stwiiDataGeneration, generation);
+    assert.equal(f.saves, 1);
+    assert.equal(f.metadataSaves.length, 1);
+    assert.equal(f.metadataSaves[0].chatId, 'chat-a');
+    assertReportsRemoved(f.metadataSaves[0].metadata);
+    assert.equal(f.metadataSaves[0].metadata.stwiiDataGeneration, generation);
+    assert.equal(f.context.document.body.children.length, 0);
+    assert.equal(f.context.console.debug, f.originalDebug);
+    assert.equal(f.eventSource.listenerCount('activated'), 0);
+    assert.equal(f.eventSource.listenerCount('chat'), 0);
+    assert.equal(f.eventSource.listenerCount('generation'), 0);
+});
+
+test('repeated clean rotates the generation and cleanup without a current chat skips metadata persistence', async () => {
+    const f = fixture(true, 'alice', {}, undefined, { activate: false, metadata: reportMetadata() });
+    await f.context.onClean();
+    const first = f.context.extension_settings.worldInfoInfo.cleanupGeneration;
+    Object.assign(f.metadata, reportMetadata('New history'));
+    await f.context.onClean();
+    const second = f.context.extension_settings.worldInfoInfo.cleanupGeneration;
+    assert.notEqual(second, first);
+    assertReportsRemoved(f.metadata);
+    assert.equal(f.metadata.stwiiDataGeneration, second);
+    assert.equal(f.saves, 2);
+    assert.equal(f.metadataSaves.length, 2);
+
+    const noChat = fixture(true, 'alice', {}, undefined, { activate: false, chatId: null, metadata: reportMetadata() });
+    await noChat.context.onClean();
+    assertReportsRemoved(noChat.metadata);
+    assert.ok(!Object.hasOwn(noChat.metadata, 'stwiiDataGeneration'));
+    assert.equal(noChat.metadataSaves.length, 0);
+    assert.equal(noChat.saves, 1);
+});
+
+test('activation prunes stale generations synchronously and preserves legacy or same-generation reports', async () => {
+    const generation = 'existing-cleanup-generation';
+    for (const marker of [undefined, 'older-generation']) {
+        const metadata = { ...reportMetadata(), ...(marker ? { stwiiDataGeneration: marker } : {}) };
+        const f = fixture(true, 'alice', { worldInfoInfo: { cleanupGeneration: generation } }, undefined, { metadata });
+        assertReportsRemoved(metadata);
+        assert.equal(metadata.stwiiDataGeneration, generation);
+        await f.ready;
+        assert.equal(f.metadataSaves.length, 1);
+    }
+    for (const cleanupGeneration of [undefined, generation]) {
+        const metadata = { ...reportMetadata(), ...(cleanupGeneration ? { stwiiDataGeneration: generation } : {}) };
+        const original = structuredClone(metadata);
+        const settings = cleanupGeneration ? { worldInfoInfo: { cleanupGeneration } } : {};
+        const f = fixture(true, 'alice', settings, undefined, { metadata });
+        await f.ready;
+        assert.deepEqual(metadata, original);
+        assert.equal(f.metadataSaves.length, 0);
+        assert.ok((await f.report()).includes('Old lorebook'));
+    }
+});
+
+test('repeated activation reuses a current runtime without duplicating listeners or UI', async () => {
+    const f = fixture();
+    await f.ready;
+    const wrappedDebug = f.context.console.debug;
+    const trigger = f.context.window.STWII.trigger;
+    await f.context.onActivate();
+    await f.context.onActivate();
+    assert.equal(f.context.document.body.children.length, 3);
+    assert.equal(f.context.window.STWII.trigger, trigger);
+    assert.equal(f.context.console.debug, wrappedDebug);
+    for (const event of ['generation', 'activated', 'chat']) assert.equal(f.eventSource.listenerCount(event), 1);
+    assert.equal(f.metadataSaves.length, 0);
+});
+
+test('unopened chats remain untouched until opened and delayed cleanup saves preserve newer history', async () => {
+    const pending = [];
+    const metadataA = reportMetadata('Old A');
+    const metadataB = reportMetadata('Old B');
+    const originalB = structuredClone(metadataB);
+    const f = fixture(true, 'alice', {}, undefined, { metadata: metadataA, saveMetadata: snapshot => new Promise(resolve => pending.push({ snapshot, resolve })) });
+    const cleaning = f.context.onClean();
+    const generation = f.context.extension_settings.worldInfoInfo.cleanupGeneration;
+    assertReportsRemoved(metadataA);
+    assert.deepEqual(metadataB, originalB, 'cleanup cannot edit an unopened chat');
+    await settleTokens();
+    assert.equal(pending.length, 1);
+    const activation = f.context.onActivate();
+    f.switchChat(metadataB, 'chat-b');
+    assertReportsRemoved(metadataB);
+    assert.equal(metadataB.stwiiDataGeneration, generation);
+    await settleTokens();
+    assert.equal(pending.length, 2);
+    assert.equal(pending[0].snapshot.chatId, 'chat-a');
+    assert.equal(pending[1].snapshot.chatId, 'chat-b');
+    const fresh = activeEntry('Fresh B');
+    start(f);
+    processing(f, fresh, 'fresh keyword');
+    commit(f, fresh);
+    complete(f, [fresh]);
+    const freshHistory = structuredClone(metadataB.stwiiBuilds);
+    pending[0].resolve();
+    await cleaning;
+    pending[1].resolve();
+    await activation;
+    await settleTokens();
+    assert.deepEqual(JSON.parse(JSON.stringify(metadataB.stwiiBuilds)), freshHistory);
+    assert.equal(metadataB.stwiiActivationEvents[0].world, 'Fresh B');
+    assert.equal(f.context.window.STWII.initialized, true, 'old save completion cannot destroy a newer runtime');
+    f.switchChat(metadataA, 'chat-a');
+    assert.equal(metadataA.stwiiDataGeneration, generation);
+    Object.assign(metadataA, reportMetadata('Fresh A'));
+    f.switchChat(metadataB, 'chat-b');
+    f.switchChat(metadataA, 'chat-a');
+    assert.equal(metadataA.stwiiBuilds[0].added[0].world, 'Fresh A', 'same-generation history survives reopening');
+    assert.equal(pending.length, 2, 'same-generation revisits do not save another prune');
+});
+
+test('report, triggered-entry, capture, and activation guards prune a silently changed chat before using its history', async () => {
+    for (const gateway of ['report', 'triggered', 'capture', 'activation']) {
+        const generation = 'current-generation';
+        const f = fixture(true, 'alice', { worldInfoInfo: { cleanupGeneration: generation } }, undefined, { metadata: { stwiiDataGeneration: generation } });
+        const old = activeEntry('Previous chat');
+        processing(f, old, 'previous keyword');
+        const stale = reportMetadata('Stale secret');
+        f.switchChat(stale, 'chat-b', false);
+        if (gateway === 'report') assert.ok(!(await f.report()).includes('Stale secret'));
+        if (gateway === 'triggered') assert.deepEqual(f.triggered(), []);
+        if (gateway === 'capture') {
+            commit(f, activeEntry('Fresh book'));
+            assert.equal(stale.stwiiActivationEvents[0].world, 'Fresh book');
+            assert.equal(stale.stwiiActivationEvents[0].primary, null, 'capture cannot inherit the previous chat draft');
+        }
+        if (gateway === 'activation') f.activate([activeEntry('Fresh book')]);
+        assert.equal(stale.stwiiDataGeneration, generation);
+        assert.ok(!stale.stwiiBuilds?.some(build => build.added?.some(entry => entry.world === 'Stale secret')));
+        await settleTokens();
+        assert.equal(f.metadataSaves.length, 1);
+    }
+});
+
+test('cleanup invalidates pending tokens, capture callbacks, and placement frames without restoring deleted data', async () => {
+    let resolveTokens;
+    const f = fixture(true, 'alice', {}, () => new Promise(resolve => { resolveTokens = resolve; }));
+    const entry = activeEntry('In flight');
+    start(f);
+    processing(f, entry, 'old keyword');
+    f.activate([entry]);
+    await settleTokens();
+    const oldDebug = f.context.console.debug;
+    const oldActivation = f.eventSource.listeners('activated')[0];
+    assert.ok(f.pendingFrames > 0);
+    await f.context.onClean();
+    const cleaned = structuredClone(f.metadata);
+    assert.equal(f.pendingFrames, 0);
+    resolveTokens(100);
+    oldDebug(`[WI] Entry ${entry.uid} activation successful, adding to prompt`, entry);
+    oldActivation([entry]);
+    f.flushFrames();
+    await settleTokens();
+    assert.deepEqual(f.metadata, cleaned);
+    assertReportsRemoved(f.metadata);
+    assert.equal(f.context.document.body.children.length, 0);
+    assert.equal(f.context.console.debug, f.originalDebug);
+});
+
+test('metadata persistence failure does not restore cleared reports or owned settings', async () => {
+    const f = fixture(true, 'alice', { worldInfoInfo: { drag: true } }, undefined, { metadata: reportMetadata(), saveMetadata: async () => { throw new Error('Persistence unavailable'); } });
+    await assert.rejects(f.context.onClean(), /Persistence unavailable/);
+    assertReportsRemoved(f.metadata);
+    assert.deepEqual(Object.keys(f.context.extension_settings.worldInfoInfo), ['cleanupGeneration']);
+    assert.equal(f.context.document.body.children.length, 0);
+    assert.equal(f.context.console.debug, f.originalDebug);
+    assert.equal(f.metadataSaves.length, 1);
+    assert.equal(f.saves, 1);
+});
+
+test('activation and chat-change persistence failures leave sanitized runtime usable', async () => {
+    const f = fixture(true, 'alice', { worldInfoInfo: { cleanupGeneration: 'current-generation' } }, undefined, { metadata: reportMetadata(), saveMetadata: async () => { throw new Error('Save unavailable'); } });
+    await f.ready;
+    assertReportsRemoved(f.metadata);
+    assert.equal(f.context.window.STWII.initialized, true);
+    f.switchChat(reportMetadata('Stale next chat'), 'chat-b');
+    assertReportsRemoved(f.metadata);
+    await settleTokens();
+    assert.equal(f.context.window.STWII.initialized, true);
+    f.activate([activeEntry('Fresh next chat')]);
+    await settleTokens();
+    assert.equal(f.triggered()[0].world, 'Fresh next chat');
+    assert.equal(f.metadataSaves.length, 2);
+});
+
+test('busy host saves skip cleanup persistence and a later stale reopen retries it', async () => {
+    const generation = 'current-generation';
+    const staleDiskCopy = reportMetadata('Saved before cleanup');
+    const f = fixture(true, 'alice', { worldInfoInfo: { cleanupGeneration: generation } }, undefined, { metadata: structuredClone(staleDiskCopy), isChatSaving: true });
+    await f.ready;
+    assertReportsRemoved(f.metadata);
+    assert.equal(f.metadata.stwiiDataGeneration, generation);
+    assert.equal(f.metadataSaves.length, 0, 'cleanup never queues behind a save for a different chat');
+    f.setChatSaving(false);
+    f.switchChat(structuredClone(staleDiskCopy), 'chat-a');
+    assertReportsRemoved(f.metadata);
+    await settleTokens();
+    assert.equal(f.metadataSaves.length, 1);
+    assert.equal(f.metadataSaves[0].chatId, 'chat-a');
+    assert.equal(f.metadataSaves[0].metadata.stwiiDataGeneration, generation);
+});
+
+test('deferred persistence skips a changed chat target and superseded cleanup generations', async () => {
+    for (const changeReference of [false, true]) {
+        const metadataA = reportMetadata('Old A');
+        const metadataB = reportMetadata('Old B');
+        const originalB = structuredClone(metadataB);
+        const f = fixture(true, 'alice', {}, undefined, { activate: false, metadata: metadataA });
+        const cleaning = f.context.onClean();
+        f.switchChat(changeReference ? metadataB : metadataA, 'chat-b', false);
+        await cleaning;
+        assert.equal(f.metadataSaves.length, 0, 'a delayed helper must not save metadata under another chat id');
+        assert.deepEqual(metadataB, originalB);
+        assertReportsRemoved(metadataA);
+    }
+    const f = fixture(true, 'alice', {}, undefined, { activate: false, metadata: reportMetadata() });
+    const firstClean = f.context.onClean();
+    const firstGeneration = f.context.extension_settings.worldInfoInfo.cleanupGeneration;
+    const secondClean = f.context.onClean();
+    const secondGeneration = f.context.extension_settings.worldInfoInfo.cleanupGeneration;
+    await Promise.all([firstClean, secondClean]);
+    assert.notEqual(firstGeneration, secondGeneration);
+    assert.equal(f.metadataSaves.length, 1);
+    assert.equal(f.metadataSaves[0].metadata.stwiiDataGeneration, secondGeneration);
+});
+
+test('a fast chat switch before persistence starts saves only the new chat cleanup', async () => {
+    const metadataA = reportMetadata('Old A');
+    const metadataB = reportMetadata('Old B');
+    const f = fixture(true, 'alice', {}, undefined, { metadata: metadataA });
+    const cleaning = f.context.onClean();
+    const activation = f.context.onActivate();
+    f.switchChat(metadataB, 'chat-b');
+    assertReportsRemoved(metadataA);
+    assertReportsRemoved(metadataB);
+    assert.equal(f.metadataSaves.length, 0);
+    await Promise.all([cleaning, activation]);
+    await settleTokens();
+    assert.equal(f.metadataSaves.length, 1);
+    assert.equal(f.metadataSaves[0].chatId, 'chat-b');
+    assert.equal(f.metadataSaves[0].metadata.stwiiDataGeneration, f.context.extension_settings.worldInfoInfo.cleanupGeneration);
+});
 
 test('activated books absent from the file list render without a slash-command lookup', async () => {
     const f = fixture();

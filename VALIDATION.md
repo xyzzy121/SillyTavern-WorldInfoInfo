@@ -1,5 +1,29 @@
 # Validation
 
+## Version 1.6.13 — extension data cleanup
+
+Validated on November 15, 2026.
+
+- All 80 tests pass, including 13 new cleanup regressions for manifest exports,
+  inactive imports, repeated cleanup, missing chats, generation rotation,
+  deferred cleanup, fresh-history preservation, and legacy upgrades.
+- Tests verify that cleanup removes only owned preferences and the five report
+  fields, preserving messages, lorebook/timed-effect state, and unrelated data.
+  Unopened chat fixtures remain unchanged until opened with the extension active.
+- Pending token, capture, and placement work cannot restore cleared data. Chat
+  switches, deferred or failed saves, busy-save retries, superseded generations,
+  and repeated activation are covered without duplicating runtime listeners/UI.
+- Syntax and whitespace checks pass. Independent review found no remaining
+  correctness issues in cleanup, lifecycle, or generation handling.
+- Isolated Chromium checks at 390 and 1280 pixels loaded the actual ES module
+  with its exports intact and resolved hooks through the manifest. Inactive
+  imports, disabled/active cleanup, reactivation, report rendering, and deferred
+  chat cleanup passed with no browser errors.
+
+Cleanup was exercised only against isolated fixtures, never existing user chats.
+The host metadata save API uses the current chat; cleanup skips already-busy
+host saves and retries old on-disk generations when those chats are reopened.
+
 ## Version 1.6.12 — mobile reset positioning
 
 Validated on November 15, 2026.

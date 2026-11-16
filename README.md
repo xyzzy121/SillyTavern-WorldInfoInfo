@@ -22,6 +22,43 @@ Visibility and privacy
 
 ![report omits hidden books](https://github.com/aikohanasaki/imagehost/blob/main/wii-hiddenreport.png)
 
+## Data cleanup (1.6.13)
+
+Requires SillyTavern 1.18.0 or newer. In **Manage Extensions**, use WorldInfo
+Info's **Clean extension data** action. SillyTavern shows its standard
+confirmation, runs cleanup, saves settings, and reloads the page.
+
+Cleanup removes the extension's preferences and saved icon position, plus its
+five report fields from the current chat. It keeps a small cleanup-generation
+marker in settings and a `stwiiDataGeneration` marker in chat metadata. When an
+older chat is opened with the extension active, its stale report fields are
+cleared and its generation marker is updated. New reports captured after cleanup
+continue normally and are preserved.
+
+If a chat save is already in progress, cleared history stays hidden and cleanup
+is persisted with a subsequent save or retried when the chat is reopened.
+
+Unopened chat files remain unchanged until opened. Uninstalling the extension
+before revisiting those chats leaves their deferred cleanup unfinished. Cleanup
+preserves chat messages, lorebooks, the host's timed-effect state, and unrelated
+settings. Token estimates are held only in memory.
+
+### Stored report metadata
+
+WorldInfo Info stores the following fields in each chat's metadata:
+
+- `stwiiActivationEvents`: activation timestamps (`ts`), exact book names and
+  entry UIDs, comments, keywords, matched primary/secondary keys, logic and reason,
+  strategy flags, capture version, and run IDs.
+- `stwiiBuilds`: build timestamps (`startedAt`), run IDs, activated-event details,
+  and captured World Info diagnostic text.
+- `stwiiLastAddedCount`, `stwiiLastLoopCounts`, and `stwiiLastLoopEntryIds`: the
+  latest activation total and per-loop counts and entry identities.
+
+Default retention is 1,000 activation events and five builds, with up to 2,000
+diagnostic text records per build. The **Clean extension data** action removes
+these five fields; minimal generation markers remain to track deferred cleanup.
+
 ## Mobile reset position (1.6.12)
 
 Reset position and `/wi-position-reset` now return the book icon to the visible

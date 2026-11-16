@@ -1,11 +1,11 @@
 import { entryKey, normalizeEntryKey, parseEntryKey, parseDetailsFromLogs, WiLogTracker } from './wi-log-parser.js';
-import { chat, chat_metadata, event_types, eventSource, main_api, saveSettingsDebounced } from '../../../../script.js';
+import { chat, chat_metadata, event_types, eventSource, getCurrentChatId, isChatSaving, main_api, saveMetadata, saveSettingsDebounced } from '../../../../script.js';
 import { metadata_keys } from '../../../authors-note.js';
 import { extension_settings } from '../../../extensions.js';
 import { promptManager } from '../../../openai.js';
 import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
 import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
-import { delay } from '../../../utils.js';
+import { delay, uuidv4 } from '../../../utils.js';
 import { getTokenCountAsync } from '../../../tokenizers.js';
 import { world_info_position } from '../../../world-info.js';
 import { isAdmin, getCurrentUserHandle } from '../../../user.js';
@@ -15,6 +15,38 @@ const STWII = (window.STWII ||= {});
 STWII.MAX_ACTIVATION_EVENTS = STWII.MAX_ACTIVATION_EVENTS ?? 1000;
 STWII.MAX_BUILDS = STWII.MAX_BUILDS ?? 5;
 STWII.MAX_BUILD_LOGS = STWII.MAX_BUILD_LOGS ?? 2000;
+
+const CHAT_REPORT_KEYS = [
+    'stwiiActivationEvents',
+    'stwiiBuilds',
+    'stwiiLastAddedCount',
+    'stwiiLastLoopCounts',
+    'stwiiLastLoopEntryIds',
+];
+
+function prepareChatCleanup() {
+    const generation = extension_settings.worldInfoInfo?.cleanupGeneration;
+    const chatId = getCurrentChatId();
+    if (typeof generation !== 'string' || !generation.length || chatId == null || chatId === '') return null;
+    const metadata = chat_metadata;
+    if (metadata.stwiiDataGeneration === generation) return null;
+    for (const key of CHAT_REPORT_KEYS) delete metadata[key];
+    metadata.stwiiDataGeneration = generation;
+    return { metadata, chatId, generation };
+}
+
+function persistChatCleanup(cleanup) {
+    if (!cleanup) return Promise.resolve();
+    return Promise.resolve().then(() => {
+        if (chat_metadata !== cleanup.metadata || getCurrentChatId() !== cleanup.chatId
+            || extension_settings.worldInfoInfo?.cleanupGeneration !== cleanup.generation) return;
+        // The host save helper waits for other saves, then selects the global
+        // chat. Avoid entering that wait with a migration for a particular chat.
+        // If busy, normal chat saving or a later reopen will persist/retry it.
+        if (isChatSaving) return;
+        return saveMetadata();
+    });
+}
 
 function pushBounded(arr, item, max) {
     try {
@@ -68,12 +100,12 @@ const getStrategy = (entry)=>{
     }
 };
 
-let generationType;
-eventSource.on(event_types.GENERATION_STARTED, (genType)=>generationType = genType);
-
 const init = ()=>{
     if (window.STWII?.initialized) return;
     STWII.initialized = true;
+    let generationType;
+    const onGenerationStarted = genType => { generationType = genType; };
+    eventSource.on(event_types.GENERATION_STARTED, onGenerationStarted);
     // One-time retention trimming on init
     try {
         if (Array.isArray(chat_metadata.stwiiActivationEvents) && chat_metadata.stwiiActivationEvents.length > STWII.MAX_ACTIVATION_EVENTS) {
@@ -290,6 +322,7 @@ const init = ()=>{
     }
 
     function resetWiTriggerPosition(triggerEl = trigger) {
+        if (disposed) return;
         if (!extension_settings.worldInfoInfo) extension_settings.worldInfoInfo = {};
         delete extension_settings.worldInfoInfo.triggerPos;
         dragging = false;
@@ -473,27 +506,32 @@ const init = ()=>{
 
     let count = -1;
     const updateBadge = async(newEntries)=>{
+        if (disposed) return;
         if (count != newEntries.length) {
             if (newEntries.length == 0) {
                 trigger.classList.add('stwii--badge-out');
                 await delay(510);
+                if (disposed) return;
                 trigger.setAttribute('data-stwii--badge-count', newEntries.length.toString());
                 trigger.classList.remove('stwii--badge-out');
             } else if (count == 0) {
                 trigger.classList.add('stwii--badge-in');
                 trigger.setAttribute('data-stwii--badge-count', newEntries.length.toString());
                 await delay(510);
+                if (disposed) return;
                 trigger.classList.remove('stwii--badge-in');
             } else {
                 trigger.setAttribute('data-stwii--badge-count', newEntries.length.toString());
                 trigger.classList.add('stwii--badge-bounce');
                 await delay(1010);
+                if (disposed) return;
                 trigger.classList.remove('stwii--badge-bounce');
             }
             count = newEntries.length;
         } else if (new Set(newEntries).difference(new Set(entries)).size > 0) {
             trigger.classList.add('stwii--badge-bounce');
             await delay(1010);
+            if (disposed) return;
             trigger.classList.remove('stwii--badge-bounce');
         }
         entries = newEntries;
@@ -576,6 +614,8 @@ const init = ()=>{
     }
 
     const onWorldInfoActivated = (entryList)=>{
+        if (disposed) return;
+        ensureCurrentChatData();
         const messageCount = chat.filter(message => !message.is_system).length;
         // Keep display fields separate from entries shared with the host.
         const filtered = entryList.filter(e => e?.disable !== true).map(entry => ({
@@ -947,14 +987,28 @@ function endBuildSession() {
         STWII.currentRunId = null;
         clearActiveEntries();
     };
-    eventSource.on(event_types.CHAT_CHANGED, resetCapture);
+    function ensureCurrentChatData() {
+        if (disposed) return false;
+        const cleanup = prepareChatCleanup();
+        if (!cleanup) return false;
+        resetCapture();
+        void persistChatCleanup(cleanup).catch(error => console.warn('[WorldInfo Info] Could not save chat cleanup', error));
+        return true;
+    }
+    const onChatChanged = () => {
+        if (disposed) return;
+        if (!ensureCurrentChatData()) resetCapture();
+    };
+    eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
 
     // The host has no entry-keyword event, so observe its WI diagnostics while
     // forwarding every original console call unchanged.
     function captureWiLog(args) {
+        if (disposed) return;
         const first = typeof args[0] === 'string' ? args[0] : '';
         const asText = args.filter(arg => typeof arg === 'string').join(' ');
         if (!/^\[WI\]/.test(first)) return;
+        ensureCurrentChatData();
         const isStart = /^\[WI\]\s+--- START WI SCAN/.test(first);
         const isBuilding = /^\[WI\]\s+--- BUILDING PROMPT ---/.test(first);
         const isDone = /^\[WI\]\s+--- DONE(?: \(DRY RUN\))? ---/.test(first);
@@ -1038,6 +1092,7 @@ function endBuildSession() {
 
 // Optional teardown to remove UI and unpatch console
 window.STWII.destroy = function() {
+    if (disposed) return;
     disposed = true;
     if (placementFrame !== null) cancelAnimationFrame(placementFrame);
     window.removeEventListener('resize', onViewportChange);
@@ -1046,7 +1101,8 @@ window.STWII.destroy = function() {
     window.removeEventListener('pointercancel', endDrag);
     visualViewport?.removeEventListener('resize', onViewportChange);
     visualViewport?.removeEventListener('scroll', onViewportChange);
-    eventSource.removeListener(event_types.CHAT_CHANGED, resetCapture);
+    eventSource.removeListener(event_types.GENERATION_STARTED, onGenerationStarted);
+    eventSource.removeListener(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.removeListener(event_types.WORLD_INFO_ACTIVATED, onWorldInfoActivated);
     resetCapture();
     try { window.STWII.unpatchConsole?.(); } catch {}
@@ -1063,6 +1119,8 @@ window.STWII.destroy = function() {
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({ name: 'wi-triggered',
         callback: (args, value)=>{
+            if (disposed) return '[]';
+            ensureCurrentChatData();
             return JSON.stringify(currentEntryList);
         },
         returns: 'list of triggered WI entries',
@@ -1085,6 +1143,8 @@ window.STWII.destroy = function() {
         returns: 'opens popup',
         helpString: 'Show keywords that triggered WI entries (most frequent first) in a scrollable popup. Usage: /wi-report',
         callback: async () => {
+            if (disposed) return 'WorldInfo Info is inactive.';
+            ensureCurrentChatData();
             // Prefer last complete build session; fallback to the last "Adding N entries" window; final fallback: all activation events
             let events = [];
             const hasBuilds = Array.isArray(chat_metadata.stwiiBuilds) && chat_metadata.stwiiBuilds.length;
@@ -1464,4 +1524,19 @@ window.STWII.destroy = function() {
         },
     }));
 };
-init();
+
+export function onActivate() {
+    const cleanup = prepareChatCleanup();
+    if (cleanup && STWII.initialized) STWII.destroy?.();
+    init();
+    return persistChatCleanup(cleanup).catch(error => console.warn('[WorldInfo Info] Could not save chat cleanup', error));
+}
+
+export async function onClean() {
+    if (STWII.initialized) STWII.destroy?.();
+    extension_settings.worldInfoInfo = { cleanupGeneration: uuidv4() };
+    for (const key of CHAT_REPORT_KEYS) delete chat_metadata[key];
+    delete chat_metadata.stwiiDataGeneration;
+    saveSettingsDebounced();
+    await persistChatCleanup(prepareChatCleanup());
+}
