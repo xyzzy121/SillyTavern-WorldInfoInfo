@@ -22,6 +22,15 @@ Visibility and privacy
 
 ![report omits hidden books](https://github.com/aikohanasaki/imagehost/blob/main/wii-hiddenreport.png)
 
+## Mobile reset position (1.6.12)
+
+Reset position and `/wi-position-reset` now return the book icon to the visible
+screen's bottom-left, with an 8-pixel margin plus device safe-area insets. Reset
+removes the custom position; the default follows viewport changes without saving
+new coordinates. The icon and open panels are kept in view during rotation,
+keyboard-related viewport changes, and zoom/panning. Panels shrink and scroll
+when necessary to fit the visible area.
+
 ## Loaded-token estimates (1.6.11)
 
 The activity panel shows a small token estimate beside each lorebook and a

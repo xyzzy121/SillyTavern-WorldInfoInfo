@@ -1,5 +1,31 @@
 # Validation
 
+## Version 1.6.12 — mobile reset positioning
+
+Validated on November 15, 2026.
+
+- All 67 tests pass, including nine new geometry-aware regressions for the reset
+  row, slash command, exposed reset function, dragging, default and saved
+  positions, safe-area insets, viewport resize/scroll, containing-block offsets,
+  oversized panels, anchor fallbacks, and listener/frame cleanup.
+- Default placement stays 8 pixels from the visible bottom-left, plus device
+  safe-area insets. Reset removes `triggerPos`; later viewport corrections do not
+  recreate saved custom coordinates. Saved positions retain their existing
+  format and are saved again only when clamping changes them.
+- Isolated Chromium checks passed all 90 observations at initial viewport widths
+  of 320, 390, and 1280 pixels, with native, disabled, and deliberately broken
+  anchor support. The harness used the actual extension JavaScript and CSS with
+  the host's transformed root and fixed `100dvh` body layout.
+- Settings/slash resets, reduced and offset visual viewports, resize/scroll,
+  real viewport rotation, and real pointer dragging kept the icon and both open
+  panels inside visible bounds. Large panels fit and scroll. Narrow and desktop
+  screenshots were visually inspected.
+- Syntax and whitespace checks pass. Independent code review found no remaining
+  correctness issues.
+
+Visual-viewport changes were simulated. These checks do not claim physical-device
+keyboard or Safari validation.
+
 ## Version 1.6.11 — loaded-token estimates
 
 Validated on November 7, 2026.

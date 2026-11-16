@@ -16,20 +16,6 @@ STWII.MAX_ACTIVATION_EVENTS = STWII.MAX_ACTIVATION_EVENTS ?? 1000;
 STWII.MAX_BUILDS = STWII.MAX_BUILDS ?? 5;
 STWII.MAX_BUILD_LOGS = STWII.MAX_BUILD_LOGS ?? 2000;
 
-function resetWiTriggerPosition(triggerEl = window.STWII?.trigger) {
-    if (!extension_settings.worldInfoInfo) extension_settings.worldInfoInfo = {};
-    delete extension_settings.worldInfoInfo.triggerPos;
-    // Clear inline overrides -> back to CSS default (bottom-left)
-    if (triggerEl) {
-        triggerEl.style.left = '';
-        triggerEl.style.top = '';
-        triggerEl.style.right = '';
-        triggerEl.style.bottom = '';
-    }
-    saveSettingsDebounced();
-}
-STWII.resetWiTriggerPosition = resetWiTriggerPosition;
-
 function pushBounded(arr, item, max) {
     try {
         arr.push(item);
@@ -230,29 +216,90 @@ const init = ()=>{
         STWII.trigger = trigger; STWII.panel = panel; STWII.configPanel = configPanel;
     }
 
-    // A position saved on a larger screen must remain reachable on first load.
-    clampSavedTriggerPosition();
+    let placementFrame = null;
+    let disposed = false;
+    // Default positions need the same viewport protection as saved positions.
+    reconcileTriggerPosition();
+    schedulePlacement();
 
     // Drag-to-move handlers and helpers
     function clamp(val, min, max) {
         return Math.max(min, Math.min(max, val));
     }
 
-    function clampSavedTriggerPosition() {
+    function getVisibleViewport() {
+        const viewport = window.visualViewport;
+        const valid = viewport && Number.isFinite(viewport.width) && viewport.width > 0
+            && Number.isFinite(viewport.height) && viewport.height > 0;
+        const left = valid && Number.isFinite(viewport.offsetLeft) ? viewport.offsetLeft : 0;
+        const top = valid && Number.isFinite(viewport.offsetTop) ? viewport.offsetTop : 0;
+        const width = valid ? viewport.width : window.innerWidth;
+        const height = valid ? viewport.height : window.innerHeight;
+        return { left, top, width, height, right: left + width, bottom: top + height };
+    }
+
+    function setFixedPosition(element, left, top) {
+        element.style.position = 'fixed';
+        element.style.left = left + 'px';
+        element.style.top = top + 'px';
+        element.style.right = 'auto';
+        element.style.bottom = 'auto';
+        // A transformed root or theme can change the fixed containing block.
+        // Saved positions and viewport bounds are measured client coordinates.
+        const rect = element.getBoundingClientRect();
+        element.style.left = (left + left - rect.left) + 'px';
+        element.style.top = (top + top - rect.top) + 'px';
+    }
+
+    function reconcileTriggerPosition(triggerEl = trigger) {
+        const bounds = getVisibleViewport();
         const pos = extension_settings.worldInfoInfo?.triggerPos;
-        if (!pos || !Number.isFinite(pos.left) || !Number.isFinite(pos.top)) return;
-        const left = clamp(pos.left, 0, window.innerWidth - trigger.offsetWidth);
-        const top = clamp(pos.top, 0, window.innerHeight - trigger.offsetHeight);
-        trigger.style.left = left + 'px';
-        trigger.style.top = top + 'px';
-        trigger.style.right = 'auto';
-        trigger.style.bottom = 'auto';
-        if (left !== pos.left || top !== pos.top) {
+        const hasSaved = pos && Number.isFinite(pos.left) && Number.isFinite(pos.top);
+        const rect = triggerEl.getBoundingClientRect();
+        const width = rect.width || triggerEl.offsetWidth;
+        const height = rect.height || triggerEl.offsetHeight;
+        const styles = getComputedStyle(triggerEl);
+        const safeInset = name => {
+            const value = Number.parseFloat(styles.getPropertyValue(name));
+            return Number.isFinite(value) ? Math.max(0, value) : 0;
+        };
+        const desiredLeft = hasSaved ? pos.left : bounds.left + 8 + safeInset('--stwii-safe-left');
+        const desiredTop = hasSaved ? pos.top : bounds.bottom - height - 8 - safeInset('--stwii-safe-bottom');
+        const left = clamp(desiredLeft, bounds.left, Math.max(bounds.left, bounds.right - width));
+        const top = clamp(desiredTop, bounds.top, Math.max(bounds.top, bounds.bottom - height));
+        setFixedPosition(triggerEl, left, top);
+        if (hasSaved && (left !== pos.left || top !== pos.top)) {
             pos.left = left;
             pos.top = top;
             saveSettingsDebounced();
         }
     }
+
+    function reconcilePlacement() {
+        if (disposed) return;
+        reconcileTriggerPosition();
+        ensurePanelsVisible();
+    }
+
+    function schedulePlacement() {
+        if (disposed || placementFrame !== null) return;
+        placementFrame = requestAnimationFrame(() => {
+            placementFrame = null;
+            reconcilePlacement();
+        });
+    }
+
+    function resetWiTriggerPosition(triggerEl = trigger) {
+        if (!extension_settings.worldInfoInfo) extension_settings.worldInfoInfo = {};
+        delete extension_settings.worldInfoInfo.triggerPos;
+        dragging = false;
+        trigger.style.touchAction = '';
+        reconcileTriggerPosition(triggerEl);
+        ensurePanelsVisible();
+        schedulePlacement();
+        saveSettingsDebounced();
+    }
+    STWII.resetWiTriggerPosition = resetWiTriggerPosition;
 
     // Feature-detect CSS Anchor Positioning
     function supportsAnchors() {
@@ -262,6 +309,7 @@ const init = ()=>{
     // Measure and place a panel near the trigger, clamped to viewport
     function placePanelNearTrigger(panelEl, triggerEl, gap = 0) {
         if (!panelEl || !triggerEl) return;
+        const bounds = getVisibleViewport();
 
         // Temporarily show to measure when hidden
         const wasHidden = getComputedStyle(panelEl).display === 'none';
@@ -279,19 +327,16 @@ const init = ()=>{
 
         // Prefer right side, flip to left if overflowing
         let left = tr.right + gap;
-        if (left + pw > window.innerWidth - 4) {
+        if (left + pw > bounds.right - 4) {
             left = tr.left - pw - gap;
         }
-        left = clamp(left, 4, Math.max(4, window.innerWidth - pw - 4));
+        left = clamp(left, bounds.left + 4, Math.max(bounds.left + 4, bounds.right - pw - 4));
 
         // Align top with trigger, clamp vertically
-        let top = clamp(tr.top, 4, Math.max(4, window.innerHeight - ph - 4));
+        const top = clamp(tr.top, bounds.top + 4, Math.max(bounds.top + 4, bounds.bottom - ph - 4));
 
         // Apply placement
-        panelEl.style.left = left + 'px';
-        panelEl.style.top = top + 'px';
-        panelEl.style.right = 'auto';
-        panelEl.style.bottom = 'auto';
+        setFixedPosition(panelEl, left, top);
 
         if (wasHidden) {
             panelEl.style.visibility = '';
@@ -301,8 +346,9 @@ const init = ()=>{
 
     // Ensure visible placement for panels when toggled/dragged/resized
     function ensurePanelsVisible() {
+        const bounds = getVisibleViewport();
         const isActive = (el) => !!el && el.classList.contains('stwii--isActive');
-        const isOffscreen = (r) => (r.left < 0) || (r.right > window.innerWidth) || (r.top < 0) || (r.bottom > window.innerHeight);
+        const isOffscreen = (r) => (r.left < bounds.left) || (r.right > bounds.right) || (r.top < bounds.top) || (r.bottom > bounds.bottom);
         const rectDistancePx = (a, b) => {
             const dx = Math.max(0, Math.max(a.left - b.right, b.left - a.right));
             const dy = Math.max(0, Math.max(a.top - b.bottom, b.top - a.bottom));
@@ -315,16 +361,16 @@ const init = ()=>{
         const maxAnchorDistancePx = 96;
 
         const ensure = (el) => {
+            el.style.setProperty('--stwii-visible-width', Math.max(0, bounds.width - 8) + 'px');
+            el.style.setProperty('--stwii-visible-height', Math.max(0, bounds.height - 8) + 'px');
             if (!isActive(el)) return;
             const r = el.getBoundingClientRect();
             const farFromTrigger = rectDistancePx(r, tr) > maxAnchorDistancePx;
             if (isOffscreen(r) || (!anchorSupported) || farFromTrigger) {
                 // If we need JS placement, disable any anchor positioning that might be partially applied.
-                if (anchorSupported) {
-                    el.style.setProperty('position-anchor', 'none');
-                    el.style.setProperty('position-area', 'auto');
-                    el.style.setProperty('position-try-fallbacks', 'none');
-                }
+                el.style.setProperty('position-anchor', 'none');
+                el.style.setProperty('position-area', 'auto');
+                el.style.setProperty('position-try-fallbacks', 'none');
                 placePanelNearTrigger(el, trigger);
             }
         };
@@ -334,14 +380,10 @@ const init = ()=>{
     }
 
     function materializeDefaultPosition() {
-        // Convert current visual placement (bottom/left CSS) to top/left pixels
+        reconcileTriggerPosition();
         const rect = trigger.getBoundingClientRect();
         const left = rect.left;
         const top = rect.top;
-        trigger.style.left = left + 'px';
-        trigger.style.top = top + 'px';
-        trigger.style.right = 'auto';
-        trigger.style.bottom = 'auto';
         if (!extension_settings.worldInfoInfo) extension_settings.worldInfoInfo = {};
         extension_settings.worldInfoInfo.triggerPos = { left, top };
     }
@@ -376,14 +418,13 @@ const init = ()=>{
         const dy = e.clientY - dragStartY;
         if (!movedEnough && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) movedEnough = true;
 
-        const newLeft = clamp(baseLeft + dx, 0, window.innerWidth - trigger.offsetWidth);
-        const newTop = clamp(baseTop + dy, 0, window.innerHeight - trigger.offsetHeight);
+        const bounds = getVisibleViewport();
+        const rect = trigger.getBoundingClientRect();
+        const newLeft = clamp(baseLeft + dx, bounds.left, Math.max(bounds.left, bounds.right - rect.width));
+        const newTop = clamp(baseTop + dy, bounds.top, Math.max(bounds.top, bounds.bottom - rect.height));
 
         // switch to top/left based positioning
-        trigger.style.left = newLeft + 'px';
-        trigger.style.top = newTop + 'px';
-        trigger.style.right = 'auto';
-        trigger.style.bottom = 'auto';
+        setFixedPosition(trigger, newLeft, newTop);
     }
 
     function endDrag(e) {
@@ -403,7 +444,7 @@ const init = ()=>{
         }
 
         // Re-place open panels after drag
-        requestAnimationFrame(ensurePanelsVisible);
+        schedulePlacement();
     }
 
     trigger.addEventListener('pointerdown', onPointerDown);
@@ -419,13 +460,14 @@ const init = ()=>{
         }
     }, true);
 
-    // Ensure the saved position stays visible on resize
-    window.addEventListener('resize', () => {
-        clampSavedTriggerPosition();
-
-        // After trigger potentially moved, place visible panels
-        ensurePanelsVisible();
-    });
+    const onViewportChange = () => {
+        reconcilePlacement();
+        schedulePlacement();
+    };
+    const visualViewport = window.visualViewport;
+    window.addEventListener('resize', onViewportChange);
+    visualViewport?.addEventListener('resize', onViewportChange);
+    visualViewport?.addEventListener('scroll', onViewportChange);
 
     let entries = [];
 
@@ -996,6 +1038,14 @@ function endBuildSession() {
 
 // Optional teardown to remove UI and unpatch console
 window.STWII.destroy = function() {
+    disposed = true;
+    if (placementFrame !== null) cancelAnimationFrame(placementFrame);
+    window.removeEventListener('resize', onViewportChange);
+    window.removeEventListener('pointermove', onPointerMove);
+    window.removeEventListener('pointerup', endDrag);
+    window.removeEventListener('pointercancel', endDrag);
+    visualViewport?.removeEventListener('resize', onViewportChange);
+    visualViewport?.removeEventListener('scroll', onViewportChange);
     eventSource.removeListener(event_types.CHAT_CHANGED, resetCapture);
     eventSource.removeListener(event_types.WORLD_INFO_ACTIVATED, onWorldInfoActivated);
     resetCapture();

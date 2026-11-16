@@ -7,34 +7,99 @@ import * as parser from '../wi-log-parser.js';
 
 // Run the extension entry point with host/DOM adapters. This exercises console
 // boundaries, activation panel, and report callbacks without a running server.
+function styleDeclaration() {
+    return Object.defineProperties({}, {
+        setProperty: { value(name, value) { this[name] = String(value); } },
+        removeProperty: { value(name) { const old = this[name] ?? ''; delete this[name]; return old; } },
+        getPropertyValue: { value(name) { return this[name] ?? ''; } },
+    });
+}
+
+function eventTarget(target = {}) {
+    const listeners = new Map();
+    return Object.assign(target, {
+        listeners,
+        addEventListener(name, listener) {
+            if (!listeners.has(name)) listeners.set(name, new Set());
+            listeners.get(name).add(listener);
+        },
+        removeEventListener(name, listener) { listeners.get(name)?.delete(listener); },
+        dispatch(name, fields = {}) {
+            const event = { target, preventDefault() {}, stopImmediatePropagation() {}, ...fields };
+            for (const listener of listeners.get(name) ?? []) listener(event);
+        },
+        listenerCount(name) { return listeners.get(name)?.size ?? 0; },
+    });
+}
+
 class Element {
     children = [];
     classes = new Set();
-    style = {};
+    style = styleDeclaration();
     dataset = {};
     listeners = new Map();
-    offsetWidth = 40;
-    offsetHeight = 32;
+    layoutWidth = 40;
+    layoutHeight = 32;
     ownText = '';
     classList = {
         add: (...values) => values.forEach(value => this.classes.add(value)),
         remove: (...values) => values.forEach(value => this.classes.delete(value)),
         contains: value => this.classes.has(value),
+        toggle: value => {
+            if (this.classes.has(value)) { this.classes.delete(value); return false; }
+            this.classes.add(value); return true;
+        },
     };
-    append(...children) { this.children.push(...children); }
+    constructor(view = {}) { this.view = view; }
+    append(...children) {
+        this.children.push(...children);
+        for (const child of children) child.parentNode = this;
+    }
+    removeChild(child) {
+        this.children.splice(this.children.indexOf(child), 1);
+        child.parentNode = null;
+    }
     addEventListener(name, listener) {
         if (!this.listeners.has(name)) this.listeners.set(name, []);
         this.listeners.get(name).push(listener);
     }
-    click() { for (const listener of this.listeners.get('click') ?? []) listener({ target: this }); }
-    getBoundingClientRect() { return { left: 0, top: 0, right: 40, bottom: 32 }; }
+    removeEventListener(name, listener) {
+        const listeners = this.listeners.get(name);
+        if (listeners) this.listeners.set(name, listeners.filter(value => value !== listener));
+    }
+    dispatch(name, fields = {}) {
+        for (const listener of this.listeners.get(name) ?? []) listener({ target: this, preventDefault() {}, stopImmediatePropagation() {}, ...fields });
+    }
+    click() { this.dispatch('click'); }
+    renderedSize(dimension) {
+        let size = dimension === 'width' ? this.layoutWidth : this.layoutHeight;
+        if (this.classes.has('stwii--panel')) {
+            const cap = Number.parseFloat(this.style.getPropertyValue(`--stwii-visible-${dimension}`));
+            if (Number.isFinite(cap)) size = Math.min(size, cap);
+        }
+        const inlineCap = Number.parseFloat(this.style[dimension === 'width' ? 'maxWidth' : 'maxHeight']);
+        return Number.isFinite(inlineCap) ? Math.min(size, inlineCap) : size;
+    }
+    get offsetWidth() { return this.renderedSize('width'); }
+    set offsetWidth(value) { this.layoutWidth = value; }
+    get offsetHeight() { return this.renderedSize('height'); }
+    set offsetHeight(value) { this.layoutHeight = value; }
+    getBoundingClientRect() {
+        const anchor = this.view.anchors && this.style.getPropertyValue('position-anchor') !== 'none' ? this.anchorRect : null;
+        const fixedOffset = this.style.position === 'fixed' ? (this.fixedOffset ?? this.view.fixedOffset ?? {}) : {};
+        const left = anchor?.left ?? ((Number.parseFloat(this.style.left) || 0) + (fixedOffset.left || 0));
+        const top = anchor?.top ?? ((Number.parseFloat(this.style.top) || 0) + (fixedOffset.top || 0));
+        const width = this.offsetWidth;
+        const height = this.offsetHeight;
+        return { left, top, right: left + width, bottom: top + height, width, height, x: left, y: top };
+    }
     setAttribute() {}
     set innerHTML(value) { this.children = []; this.ownText = value; }
     get textContent() { return this.ownText + this.children.map(child => child.textContent).join(' '); }
     set textContent(value) { this.children = []; this.ownText = String(value); }
 }
 
-function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokenizer = async text => text.length) {
+function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokenizer = async text => text.length, view = {}) {
     const commands = {};
     const metadata = {};
     const eventSource = new EventEmitter();
@@ -42,13 +107,31 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
     const tokenCalls = [];
     let popup = null;
     let saves = 0;
-    const windowEvents = {};
+    const window = eventTarget({ innerWidth: view.width ?? 390, innerHeight: view.height ?? 844 });
+    if (view.visualViewport) window.visualViewport = eventTarget({ ...view.visualViewport });
+    const frames = new Map();
+    const timers = new Map();
+    let nextCallbackId = 0;
+    const requestAnimationFrame = callback => { const id = ++nextCallbackId; frames.set(id, callback); return id; };
+    const cancelAnimationFrame = id => frames.delete(id);
+    const document = { createElement: () => new Element(view), body: new Element(view), documentElement: new Element(view) };
+    const getComputedStyle = element => ({
+        display: element.style.display || (element.classes.has('stwii--panel') && !element.classes.has('stwii--isActive') ? 'none' : 'flex'),
+        position: element.style.position || 'static',
+        getPropertyValue(name) {
+            if (name === '--stwii-safe-left') return `${view.safeLeft ?? 0}px`;
+            if (name === '--stwii-safe-bottom') return `${view.safeBottom ?? 0}px`;
+            return element.style.getPropertyValue(name) || document.documentElement.style.getPropertyValue(name);
+        },
+    });
+    Object.assign(window, { getComputedStyle, requestAnimationFrame, cancelAnimationFrame });
     const context = {
         ...parser,
         console: { debug: (...args) => consoleCalls.push(args), log: (...args) => consoleCalls.push(args) },
-        window: { innerWidth: 390, innerHeight: 844, addEventListener(name, listener) { windowEvents[name] = listener; } },
-        CSS: { supports: () => false },
-        document: { createElement: () => new Element(), body: new Element() },
+        window,
+        CSS: { supports: () => view.anchors ?? false },
+        document,
+        getComputedStyle,
         chat: [], chat_metadata: metadata, main_api: 'openai',
         extension_settings: extensionSettings,
         metadata_keys: { depth: 'noteDepth', prompt: 'notePrompt' },
@@ -65,7 +148,10 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
         SlashCommandParser: { commands, addCommandObject(command) { commands[command.name] = command; } },
         Popup: class { constructor(element) { popup = element; } async show() {} },
         POPUP_TYPE: { TEXT: 1 },
-        requestAnimationFrame() {},
+        requestAnimationFrame,
+        cancelAnimationFrame,
+        setTimeout(callback) { const id = ++nextCallbackId; timers.set(id, callback); return id; },
+        clearTimeout(id) { timers.delete(id); },
     };
     const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8').replace(/^import .+;\r?\n/gm, '');
     runInNewContext(source, context);
@@ -75,7 +161,7 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
         activate(entries) { return eventSource.listeners('activated')[0](entries); },
         triggered() { return JSON.parse(commands['wi-triggered'].callback()); },
         setSetting(name, value) {
-            const row = { group: 0, order: 1, mes: 2 }[name];
+            const row = { group: 0, order: 1, mes: 2, drag: 3 }[name];
             const checkbox = context.window.STWII.configPanel.children[row].children[0];
             checkbox.checked = value;
             checkbox.click();
@@ -83,8 +169,21 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
         resize(width, height) {
             context.window.innerWidth = width;
             context.window.innerHeight = height;
-            windowEvents.resize();
+            window.dispatch('resize');
         },
+        viewport(values, name = 'resize') {
+            Object.assign(window.visualViewport, values);
+            window.visualViewport.dispatch(name);
+        },
+        flushFrames() {
+            for (let pass = 0; frames.size > 0; pass++) {
+                assert.ok(pass < 20, 'animation frames must settle');
+                const pending = [...frames.values()];
+                frames.clear();
+                for (const callback of pending) callback();
+            }
+        },
+        get pendingFrames() { return frames.size; },
         get saves() { return saves; },
         log: (...args) => context.console.debug(...args),
         async report() { await commands['wi-report'].callback(); return popup.textContent; },
@@ -388,7 +487,8 @@ test('a saved desktop trigger position is visible on the first phone load and af
 
 test('default, valid, and negative saved trigger positions are handled independently', () => {
     const defaults = fixture();
-    assert.equal(defaults.context.window.STWII.trigger.style.left, undefined);
+    assert.equal(defaults.context.window.STWII.trigger.style.position, 'fixed');
+    assertPosition(defaults.context.window.STWII.trigger, 8, 804);
     assert.equal(defaults.context.extension_settings.worldInfoInfo?.triggerPos, undefined);
     assert.equal(defaults.saves, 0);
     const valid = fixture(true, 'alice', { worldInfoInfo: { triggerPos: { left: 12, top: 30 } } });
@@ -398,6 +498,203 @@ test('default, valid, and negative saved trigger positions are handled independe
     const negative = fixture(true, 'alice', { worldInfoInfo: { triggerPos: { left: -15, top: -20 } } });
     assert.equal(negative.context.window.STWII.trigger.style.left, '0px');
     assert.equal(negative.context.window.STWII.trigger.style.top, '0px');
+});
+
+function mobileFixture(view = {}, settings = {}) {
+    return fixture(true, 'alice', settings, undefined, view);
+}
+
+function assertPosition(element, left, top) {
+    const rect = element.getBoundingClientRect();
+    assert.equal(rect.left, left);
+    assert.equal(rect.top, top);
+}
+
+function assertInside(element, bounds, margin = 0) {
+    const rect = element.getBoundingClientRect();
+    assert.ok(rect.left >= bounds.left + margin, `left ${rect.left} must fit within ${bounds.left + margin}`);
+    assert.ok(rect.top >= bounds.top + margin, `top ${rect.top} must fit within ${bounds.top + margin}`);
+    assert.ok(rect.right <= bounds.left + bounds.width - margin, `right ${rect.right} must fit visible width`);
+    assert.ok(rect.bottom <= bounds.top + bounds.height - margin, `bottom ${rect.bottom} must fit visible height`);
+}
+
+test('all reset entry points remove a saved position and immediately restore the visible default', () => {
+    const resetActions = [
+        f => f.context.window.STWII.configPanel.children[4].click(),
+        f => f.commands['wi-position-reset'].callback(),
+        f => f.context.window.STWII.resetWiTriggerPosition(),
+    ];
+    for (const reset of resetActions) {
+        const settings = { worldInfoInfo: { drag: true, triggerPos: { left: 120, top: 300 } } };
+        const f = mobileFixture({}, settings);
+        const trigger = f.context.window.STWII.trigger;
+        assertPosition(trigger, 120, 300);
+        reset(f);
+        assert.ok(!Object.hasOwn(settings.worldInfoInfo, 'triggerPos'));
+        assert.equal(settings.worldInfoInfo.drag, true);
+        assertPosition(trigger, 8, 804);
+        assert.equal(f.saves, 1, 'reset persists its deletion exactly once');
+        assert.ok(f.pendingFrames > 0, 'reset schedules a follow-up layout check');
+        f.flushFrames();
+        assertPosition(trigger, 8, 804);
+        assert.equal(f.saves, 1, 'follow-up placement does not create or persist a custom position');
+    }
+});
+
+test('reset after an actual drag returns the icon to the mobile bottom-left corner', () => {
+    const settings = { worldInfoInfo: { drag: true } };
+    const f = mobileFixture({}, settings);
+    const trigger = f.context.window.STWII.trigger;
+    trigger.dispatch('pointerdown', { button: 0, pointerType: 'touch', pointerId: 1, clientX: 20, clientY: 816 });
+    f.context.window.dispatch('pointermove', { pointerId: 1, clientX: 120, clientY: 616 });
+    f.context.window.dispatch('pointerup', { pointerId: 1 });
+    assertPosition(trigger, 108, 604);
+    assert.deepEqual({ ...settings.worldInfoInfo.triggerPos }, { left: 108, top: 604 });
+    assert.equal(f.saves, 1);
+    f.context.window.STWII.configPanel.children[4].click();
+    assertPosition(trigger, 8, 804);
+    assert.ok(!Object.hasOwn(settings.worldInfoInfo, 'triggerPos'));
+    assert.equal(f.saves, 2);
+    f.flushFrames();
+    assertPosition(trigger, 8, 804);
+    assert.equal(f.saves, 2);
+});
+
+test('the default icon follows window and visual viewport changes without saving a custom position', () => {
+    const f = mobileFixture();
+    const trigger = f.context.window.STWII.trigger;
+    f.resize(844, 390);
+    assertPosition(trigger, 8, 350);
+    f.flushFrames();
+    assertPosition(trigger, 8, 350);
+    assert.equal(f.saves, 0);
+    assert.equal(f.context.extension_settings.worldInfoInfo?.triggerPos, undefined);
+
+    const v = mobileFixture({ visualViewport: { offsetLeft: 12, offsetTop: 70, width: 320, height: 480 } });
+    const visualTrigger = v.context.window.STWII.trigger;
+    assertPosition(visualTrigger, 20, 510);
+    v.viewport({ offsetLeft: 24, offsetTop: 120, width: 280, height: 300 });
+    assertPosition(visualTrigger, 32, 380);
+    v.viewport({ offsetTop: 200 }, 'scroll');
+    assertPosition(visualTrigger, 32, 460);
+    v.flushFrames();
+    assertPosition(visualTrigger, 32, 460);
+    assert.equal(v.saves, 0);
+    assert.equal(v.context.extension_settings.worldInfoInfo?.triggerPos, undefined);
+});
+
+test('safe-area insets apply to the default and malformed visual viewports fall back to window dimensions', () => {
+    const safe = mobileFixture({ safeLeft: 11, safeBottom: 23, visualViewport: { offsetLeft: 50, offsetTop: 70, width: 320, height: 480 } });
+    assertPosition(safe.context.window.STWII.trigger, 69, 487);
+    assert.equal(safe.saves, 0);
+    for (const visualViewport of [
+        { offsetLeft: 10, offsetTop: 20, width: 0, height: 300 },
+        { offsetLeft: 10, offsetTop: 20, width: 300, height: -1 },
+        { offsetLeft: 10, offsetTop: 20, width: NaN, height: 400 },
+    ]) {
+        const f = mobileFixture({ visualViewport });
+        assertPosition(f.context.window.STWII.trigger, 8, 804);
+        assert.equal(f.saves, 0);
+    }
+});
+
+test('saved coordinates clamp to the visible viewport and persist only when clamping changes them', () => {
+    const settings = { worldInfoInfo: { triggerPos: { left: 1000, top: 1000 } } };
+    const f = mobileFixture({ visualViewport: { offsetLeft: 50, offsetTop: 100, width: 280, height: 420 } }, settings);
+    const trigger = f.context.window.STWII.trigger;
+    assertPosition(trigger, 290, 488);
+    assert.deepEqual(settings.worldInfoInfo.triggerPos, { left: 290, top: 488 });
+    assert.equal(f.saves, 1);
+    f.viewport({ offsetLeft: 80, offsetTop: 160 }, 'scroll');
+    assertPosition(trigger, 290, 488);
+    assert.equal(f.saves, 1);
+    f.viewport({ width: 120, height: 180 });
+    assertPosition(trigger, 160, 308);
+    assert.deepEqual(settings.worldInfoInfo.triggerPos, { left: 160, top: 308 });
+    assert.equal(f.saves, 2);
+    f.flushFrames();
+    assert.equal(f.saves, 2);
+});
+
+test('fixed placement compensates for containing-block offsets for defaults, saved positions, and reset', () => {
+    const view = { fixedOffset: { left: 73, top: -120 } };
+    const defaults = mobileFixture(view);
+    assertPosition(defaults.context.window.STWII.trigger, 8, 804);
+    const settings = { worldInfoInfo: { triggerPos: { left: 30, top: 60 } } };
+    const saved = mobileFixture(view, settings);
+    assertPosition(saved.context.window.STWII.trigger, 30, 60);
+    assert.deepEqual(settings.worldInfoInfo.triggerPos, { left: 30, top: 60 });
+    assert.equal(saved.saves, 0);
+    saved.commands['wi-position-reset'].callback();
+    assertPosition(saved.context.window.STWII.trigger, 8, 804);
+    saved.flushFrames();
+    assertPosition(saved.context.window.STWII.trigger, 8, 804);
+    assert.equal(saved.saves, 1);
+});
+
+test('oversized active panels are capped and positioned within the visible viewport while inactive panels stay put', () => {
+    const bounds = { left: 20, top: 100, width: 300, height: 400 };
+    const f = mobileFixture({ visualViewport: { offsetLeft: bounds.left, offsetTop: bounds.top, width: bounds.width, height: bounds.height } });
+    const panel = f.panel;
+    panel.offsetWidth = 1000;
+    panel.offsetHeight = 1000;
+    panel.style.left = '999px';
+    panel.style.top = '999px';
+    panel.classList.add('stwii--isActive');
+    const config = f.context.window.STWII.configPanel;
+    config.style.left = '777px';
+    config.style.top = '777px';
+    f.viewport({});
+    f.flushFrames();
+    assert.equal(panel.style.getPropertyValue('--stwii-visible-width'), '292px');
+    assert.equal(panel.style.getPropertyValue('--stwii-visible-height'), '392px');
+    assertInside(panel, bounds, 4);
+    assert.equal(config.style.left, '777px');
+    assert.equal(config.style.top, '777px');
+    config.offsetWidth = 1000;
+    config.offsetHeight = 1000;
+    config.classList.add('stwii--isActive');
+    f.viewport({}, 'scroll');
+    f.flushFrames();
+    assertInside(config, bounds, 4);
+});
+
+test('panel fallback handles unavailable, offscreen, and broken anchor positioning with containing-block offsets', () => {
+    for (const anchors of [false, true]) {
+        for (const anchorRect of [{ left: 600, top: 600 }, { left: 0, top: 0 }]) {
+            const f = mobileFixture({ anchors, fixedOffset: { left: 45, top: -90 } });
+            const panel = f.panel;
+            panel.offsetWidth = 180;
+            panel.offsetHeight = 220;
+            panel.anchorRect = anchorRect;
+            panel.classList.add('stwii--isActive');
+            f.resize(390, 844);
+            f.flushFrames();
+            assertInside(panel, { left: 0, top: 0, width: 390, height: 844 }, 4);
+            assert.equal(panel.style.position, 'fixed');
+            if (anchors) assert.equal(panel.style.getPropertyValue('position-anchor'), 'none');
+        }
+    }
+});
+
+test('destroy removes viewport listeners and cancels deferred position reconciliation', () => {
+    const f = mobileFixture({ visualViewport: { offsetLeft: 0, offsetTop: 0, width: 390, height: 844 } });
+    const win = f.context.window;
+    assert.equal(win.listenerCount('resize'), 1);
+    assert.equal(win.visualViewport.listenerCount('resize'), 1);
+    assert.equal(win.visualViewport.listenerCount('scroll'), 1);
+    f.resize(844, 390);
+    assert.ok(f.pendingFrames > 0);
+    win.STWII.destroy();
+    assert.equal(win.listenerCount('resize'), 0);
+    assert.equal(win.visualViewport.listenerCount('resize'), 0);
+    assert.equal(win.visualViewport.listenerCount('scroll'), 0);
+    assert.equal(f.pendingFrames, 0);
+    const before = win.STWII.trigger.getBoundingClientRect();
+    f.resize(120, 120);
+    f.viewport({ width: 100, height: 100 });
+    f.flushFrames();
+    assert.deepEqual(win.STWII.trigger.getBoundingClientRect(), before);
 });
 
 function start(f, dry = false) {
