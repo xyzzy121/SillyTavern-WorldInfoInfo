@@ -1,5 +1,6 @@
 import { entryKey, normalizeEntryKey, parseEntryKey, parseDetailsFromLogs, WiLogTracker } from './wi-log-parser.js';
-import { chat, chat_metadata, event_types, eventSource, extension_prompts, extension_prompt_types, getCurrentChatId, isChatSaving, main_api, saveMetadata, saveSettingsDebounced } from '../../../../script.js';
+import { createPromptBreakdown } from './prompt-breakdown.js';
+import { chat, chat_metadata, event_types, eventSource, extension_prompts, extension_prompt_types, getCurrentChatId, isChatSaving, saveMetadata, saveSettingsDebounced } from '../../../../script.js';
 import { metadata_keys, NOTE_MODULE_NAME } from '../../../authors-note.js';
 import { extension_settings } from '../../../extensions.js';
 import { promptManager } from '../../../openai.js';
@@ -117,6 +118,7 @@ const init = ()=>{
         pendingAuthorNote = null;
     };
     const onGenerationEnded = () => {
+        breakdown.end();
         pendingAuthorNote = null;
         generationType = undefined;
         generationRevision++;
@@ -624,6 +626,11 @@ const init = ()=>{
     const onWorldInfoActivated = (entryList)=>{
         if (disposed) return;
         ensureCurrentChatData();
+        if (extension_settings.worldInfoInfo?.showPromptBreakdown === true) {
+            const visible = getWorldVisibilityFilter();
+            const hidden = entryList.filter(entry => entry?.disable !== true && !visible(entry?.world));
+            if (hidden.length) breakdown.markRestricted(hidden.some(entry => entry.position === world_info_position.outlet));
+        }
         currentChat = chat.map(message => ({ ...message }));
         if (generationType === 'swipe') currentChat.pop();
         currentAuthorNote = pendingAuthorNote?.metadata === chat_metadata
@@ -652,6 +659,7 @@ const init = ()=>{
         const isOrdered = extension_settings.worldInfoInfo?.order ?? true;
         const isMes = extension_settings.worldInfoInfo?.mes ?? true;
         panel.innerHTML = '';
+        breakdown.appendTo(panel);
         tokenBookLabels = [];
         tokenTotalLabel = document.createElement('div');
         tokenTotalLabel.classList.add('stwii--token-total');
@@ -914,6 +922,16 @@ const init = ()=>{
         }
     };
 
+    const breakdown = createPromptBreakdown({
+        document,
+        getContext: () => SillyTavern.getContext(),
+        getManager: () => promptManager,
+        ensureChat: ensureCurrentChatData,
+        redraw: () => updatePanel(currentEntryList),
+        schedulePlacement,
+    });
+    if (extension_settings.worldInfoInfo?.showPromptBreakdown === true) updatePanel(currentEntryList);
+
     // Build session tracking based on engine markers
     let stwiiCurrentBuild = null;
     // Per-run loop counts (for latest non-dry run), and dry-run flag
@@ -994,6 +1012,7 @@ function endBuildSession() {
     }
 
     const resetCapture = () => {
+        breakdown.reset();
         logTracker.reset();
         stwiiCurrentBuild = null;
         stwiiCurrentLoopCounts = null;
@@ -1138,6 +1157,7 @@ function endBuildSession() {
 window.STWII.destroy = function() {
     if (disposed) return;
     disposed = true;
+    breakdown.destroy();
     if (placementFrame !== null) cancelAnimationFrame(placementFrame);
     window.removeEventListener('resize', onViewportChange);
     window.removeEventListener('pointermove', onPointerMove);
@@ -1534,14 +1554,16 @@ window.STWII.destroy = function() {
             return 'Opened WI Report popup.';
         },
     }));
+    return breakdown.ready;
 };
 
 export function onActivate() {
     const cleanup = prepareChatCleanup();
     if (cleanup && STWII.initialized) STWII.destroy?.();
     if (STWII.initialized) reconcileActiveChat?.();
-    init();
-    return persistChatCleanup(cleanup).catch(error => console.warn('[WorldInfo Info] Could not save chat cleanup', error));
+    const ready = init();
+    const saved = persistChatCleanup(cleanup).catch(error => console.warn('[WorldInfo Info] Could not save chat cleanup', error));
+    return Promise.all([ready, saved]);
 }
 
 export async function onClean() {

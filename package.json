@@ -1,10 +1,10 @@
 {
   "name": "sillytavern-worldinfo-info",
-  "version": "1.6.14",
+  "version": "1.7.0",
   "private": true,
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "check": "node --check index.js && node --check wi-log-parser.js"
+    "check": "node --check index.js && node --check wi-log-parser.js && node --check prompt-breakdown.js && node --check prompt-labels.js && node --check chat-breakdown.js && node --check text-breakdown.js"
   }
 }

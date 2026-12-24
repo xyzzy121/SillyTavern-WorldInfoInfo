@@ -1,5 +1,28 @@
 # Validation
 
+## Version 1.7.0 — optional full prompt breakdown
+
+Validated on December 23, 2026.
+
+- All 131 Node tests pass, including 29 new tests for the settings lifecycle,
+  source attribution, final ordering, grouped messages, depth injections,
+  prompt privacy, token counting, and stale or cancelled requests.
+- Six Chromium layout checks passed at widths of 320, 390, and 1280 pixels
+  with native anchors and fallback placement. The drawer matched the native
+  Image Captioning drawer across theme changes. Keyboard and touch controls,
+  saved preferences, long labels, panel growth, and cleanup passed.
+- Six generation checks used a fresh local SillyTavern 1.20.1 instance with
+  synthetic chats, provider replies, and tokenizer responses. Both Chat
+  Completion and Kobold Text Completion passed with a temporary assistant,
+  a character card, and a character with two active lorebooks.
+- With lore active, the order of the two World Info sections, persona,
+  character description, personality, scenario, and history matched the
+  intercepted request in each mode. The presets placed the persona in
+  different positions. Both books retained their individual counts.
+- No live provider, account data, or existing chat was used. The generation
+  checks cover request assembly and rendering. Provider billing accuracy
+  was outside these checks.
+
 ## Version 1.6.14 — report and activity-state corrections
 
 Validated on November 16, 2026.

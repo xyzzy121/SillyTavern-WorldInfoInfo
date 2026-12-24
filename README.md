@@ -22,6 +22,40 @@ Visibility and privacy
 
 ![report omits hidden books](https://github.com/aikohanasaki/imagehost/blob/main/wii-hiddenreport.png)
 
+## Full prompt breakdown (1.7.0)
+
+In **Extensions → WorldInfo Info**, enable **Show full prompt breakdown**.
+Generate a reply, then open the floating book. The numbered list shows the
+order of the latest outgoing prompt, with estimated tokens for each section
+and a total. This setting is off by default.
+
+The list includes identifiable system and custom prompts, persona and character
+information, examples, World Info, Author's Note, and other injections. Adjacent
+chat messages share a row. An identifiable injection between messages starts a
+new row. The breakdown works even when no World Info entries activate.
+
+**Loaded lore** still counts activated lorebook content separately. World Info
+already present in the submitted prompt counts once toward the prompt total.
+The two estimates can differ when formatting, context limits, or insertion
+rules change what reaches the request.
+
+- **Chat Completion** uses the outgoing messages and SillyTavern's Prompt
+  Manager estimates. Merged system messages share a count. Messages whose
+  source can no longer be identified use their role as a label.
+- **Text Completion** uses the submitted positive prompt. Unidentified text
+  appears as **Other**. SillyTavern tokenizes the whole prompt separately,
+  so the total can differ from the sum of the rows.
+- The `≈` figures describe the input assembled by SillyTavern. Provider-side
+  conversions, separate request fields such as tool definitions, and model
+  billing rules can affect actual usage. Additional counts use SillyTavern's
+  configured tokenizer, which can be remote.
+
+Only the checkbox preference is saved. The breakdown adds no chat metadata.
+It displays labels and counts, and clears on chat changes, disabling the option,
+or **Clean extension data**. Hidden lore suppresses the total and any sections
+that may include it. A hidden outlet can appear anywhere, so it suppresses all
+sections for that request.
+
 ## Activity and report corrections (1.6.14)
 
 Empty scans and latest activation totals of zero now produce an empty report

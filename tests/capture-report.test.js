@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { EventEmitter } from 'node:events';
 import * as parser from '../wi-log-parser.js';
+import { createPromptBreakdown } from '../prompt-breakdown.js';
 
 // Run the extension entry point with host/DOM adapters. This exercises console
 // boundaries, activation panel, and report callbacks without a running server.
@@ -60,6 +61,7 @@ class Element {
         this.children.splice(this.children.indexOf(child), 1);
         child.parentNode = null;
     }
+    remove() { this.parentNode?.removeChild(this); }
     addEventListener(name, listener) {
         if (!this.listeners.has(name)) this.listeners.set(name, []);
         this.listeners.get(name).push(listener);
@@ -119,7 +121,21 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
     let nextCallbackId = 0;
     const requestAnimationFrame = callback => { const id = ++nextCallbackId; frames.set(id, callback); return id; };
     const cancelAnimationFrame = id => frames.delete(id);
-    const document = { createElement: () => new Element(view), body: new Element(view), documentElement: new Element(view) };
+    const settingsHost = new Element(view);
+    const document = {
+        body: new Element(view), documentElement: new Element(view),
+        getElementById: id => id === 'extensions_settings2' ? settingsHost : null,
+        createElement(tag) {
+            const element = new Element(view);
+            if (tag === 'template') {
+                const drawer = new Element(view);
+                const input = new Element(view);
+                drawer.querySelector = selector => selector === '#stwii-show-prompt-breakdown' ? input : null;
+                element.content = { firstElementChild: drawer };
+            }
+            return element;
+        },
+    };
     const getComputedStyle = element => ({
         display: element.style.display || (element.classes.has('stwii--panel') && !element.classes.has('stwii--isActive') ? 'none' : 'flex'),
         position: element.style.position || 'static',
@@ -132,6 +148,7 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
     Object.assign(window, { getComputedStyle, requestAnimationFrame, cancelAnimationFrame });
     const context = {
         ...parser,
+        createPromptBreakdown,
         console: Object.fromEntries(['debug', 'log', 'warn', 'error'].map(name => [name, (...args) => consoleCalls.push(args)])),
         window,
         CSS: { supports: () => view.anchors ?? false },
@@ -143,10 +160,13 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
         NOTE_MODULE_NAME: '2_floating_prompt',
         extension_settings: extensionSettings,
         metadata_keys: { depth: 'noteDepth', prompt: 'notePrompt' },
-        world_info_position: { before: 0, after: 1, ANTop: 2, ANBottom: 3, atDepth: 4, EMTop: 5, EMBottom: 6 },
+        world_info_position: { before: 0, after: 1, ANTop: 2, ANBottom: 3, atDepth: 4, EMTop: 5, EMBottom: 6, outlet: 7 },
         event_types: {
             GENERATION_STARTED: 'generation', GENERATION_STOPPED: 'generation-stopped',
             GENERATION_ENDED: 'generation-ended', CHAT_CHANGED: 'chat', WORLD_INFO_ACTIVATED: 'activated',
+            GENERATION_AFTER_COMMANDS: 'after-commands', GENERATE_BEFORE_COMBINE_PROMPTS: 'before-combine',
+            GENERATE_AFTER_COMBINE_PROMPTS: 'after-combine', GENERATE_AFTER_DATA: 'after-data',
+            CHAT_COMPLETION_SETTINGS_READY: 'chat-ready',
         },
         eventSource,
         saveSettingsDebounced() { saves++; },
@@ -172,13 +192,22 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
         setTimeout(callback) { const id = ++nextCallbackId; timers.set(id, callback); return id; },
         clearTimeout(id) { timers.delete(id); },
     };
+    context.SillyTavern = {
+        getContext: () => ({
+            eventSource, eventTypes: context.event_types, extensionSettings, extensionPrompts: context.extension_prompts,
+            getTokenCountAsync: context.getTokenCountAsync, saveSettingsDebounced: context.saveSettingsDebounced,
+            t: (parts, ...values) => String.raw(parts, ...values), translate: text => text,
+            renderExtensionTemplateAsync: view.renderTemplate ?? (async () => '<div></div>'),
+        }),
+    };
     const originalDebug = context.console.debug;
     const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
         .replace(/^import .+;\r?\n/gm, '').replace(/^export /gm, '');
     runInNewContext(source, context);
     const ready = view.activate === false ? undefined : context.onActivate();
     return {
-        context, eventSource, consoleCalls, commands, tokenCalls, metadataSaves, ready, originalDebug,
+        context, eventSource, consoleCalls, commands, tokenCalls, metadataSaves, ready, originalDebug, settingsHost,
+        get promptToggle() { return settingsHost.children[0]?.querySelector('#stwii-show-prompt-breakdown'); },
         get metadata() { return context.chat_metadata; },
         get chatId() { return currentChatId; },
         setChatSaving(value) { context.isChatSaving = value; },
@@ -1483,4 +1512,262 @@ test('an explicit latest zero count overrides a retained nonempty build', async 
     assert.ok(report.includes('Entries added to WI: 0'));
     assert.ok(!report.includes('Older completed run'));
     assert.ok(!report.includes('old keyword'));
+});
+
+function promptFixture(tokenizer, admin = true) {
+    return fixture(admin, 'alice', { worldInfoInfo: { showPromptBreakdown: true } }, tokenizer);
+}
+
+function promptSection(f) {
+    return elementsWithClass(f.panel, 'stwii--prompt-breakdown')[0];
+}
+
+function beginPrompt(f, type = 'normal', dry = false) {
+    f.eventSource.emit('generation', type, {}, dry);
+    f.eventSource.emit('after-commands', type, {}, dry);
+}
+
+function prepareMessages(f, fields) {
+    const leaves = fields.map(([identifier, content, tokens, role = 'system']) => ({ identifier, content, tokens, role }));
+    f.context.promptManager.messages = { flatten: () => leaves };
+    const prompt = Object.freeze(leaves.map(({ content, role }) => Object.freeze({ content, role })));
+    f.eventSource.emit('after-data', Object.freeze({ prompt }), false);
+    return prompt;
+}
+
+function sendText(f, text) {
+    beginPrompt(f);
+    f.eventSource.emit('before-combine', { main: text, storyString: text });
+    f.eventSource.emit('after-combine', { prompt: text, dryRun: false });
+    f.eventSource.emit('after-data', { prompt: text }, false);
+    f.eventSource.emit('generation-ended');
+}
+
+test('native drawer has one opt-in control, preserves preferences and does no prompt work while off', async () => {
+    const html = readFileSync(new URL('../settings.html', import.meta.url), 'utf8');
+    assert.equal(html.match(/<input\b/g).length, 1);
+    assert.match(html, /inline-drawer-toggle inline-drawer-header/);
+    assert.match(html, /class="checkbox_label" for="stwii-show-prompt-breakdown"/);
+    assert.doesNotMatch(html, /style=/);
+    const settings = { worldInfoInfo: { group: false } };
+    const f = fixture(true, 'alice', settings);
+    await f.ready;
+    await f.context.onActivate();
+    assert.equal(f.settingsHost.children.length, 1);
+    assert.equal(f.promptToggle.checked, false);
+    assert.equal(f.eventSource.listenerCount('after-data'), 0);
+    sendText(f, 'off');
+    await settleTokens();
+    assert.equal(promptSection(f), undefined);
+    assert.deepEqual(f.tokenCalls, []);
+    f.promptToggle.checked = true;
+    f.promptToggle.dispatch('change');
+    assert.equal(f.saves, 1);
+    assert.deepEqual(settings.worldInfoInfo, { group: false, showPromptBreakdown: true });
+    assert.match(promptSection(f).textContent, /Waiting for generation/);
+    sendText(f, 'private input');
+    await settleTokens();
+    assert.match(promptSection(f).textContent, /Main Prompt/);
+    f.promptToggle.checked = false;
+    f.promptToggle.dispatch('change');
+    assert.equal(promptSection(f), undefined);
+    assert.equal(f.eventSource.listenerCount('chat-ready'), 0);
+    assert.equal(f.saves, 2);
+    assert.deepEqual(settings.worldInfoInfo, { group: false, showPromptBreakdown: false });
+    assert.deepEqual(f.metadata, {});
+});
+
+test('a pending settings template cannot reattach after cleanup or replace the new drawer', async () => {
+    let finish;
+    let calls = 0;
+    const f = fixture(true, 'alice', {}, undefined, {
+        renderTemplate: () => ++calls === 1 ? new Promise(resolve => { finish = resolve; }) : '<div></div>',
+    });
+    await f.context.onClean();
+    await f.context.onActivate();
+    finish('<div></div>');
+    await f.ready;
+    assert.equal(f.settingsHost.children.length, 1);
+    assert.equal(f.promptToggle.checked, false);
+});
+
+test('the submitted request determines prompt order and totals with in-chat lore and grouped messages', async () => {
+    const f = promptFixture();
+    await f.ready;
+    assert.equal(f.promptToggle.checked, true);
+    beginPrompt(f, 'swipe');
+    f.context.extension_prompts.customDepthWI_1_0 = { value: 'Lore text', position: 1, role: 0, depth: 1 };
+    f.context.promptManager.serviceSettings = { prompts: [{ identifier: 'custom', name: '<b>My prompt</b>' }] };
+    f.activate([activeEntry('Guide', 1, { content: 'Lore text' })]);
+    const messages = prepareMessages(f, [
+        ['personaDescription', 'Private persona', 30], ['custom', 'Private prompt', 20],
+        ['chatHistory-1', 'Hello', 5, 'user'], ['chatHistory-2', 'Hi', 6, 'assistant'],
+        ['chatHistory-3', 'Lore text', 8], ['chatHistory-4', 'Next', 7, 'user'], ['scenario', 'Trimmed', 999],
+    ]);
+    f.eventSource.emit('chat-ready', { type: 'quiet', messages: [{ role: 'system', content: 'Background' }] });
+    f.eventSource.emit('chat-ready', { messages: [messages[1], messages[0], ...messages.slice(2, -1)] });
+    f.eventSource.emit('generation-ended');
+    await settleTokens();
+    const section = promptSection(f);
+    assert.equal(f.panel.children[0], section);
+    assert.match(section.textContent, /Prompt breakdown ≈76 tokens/);
+    assert.deepEqual(elementsWithClass(section, 'stwii--token-row').map(x => x.textContent), [
+        '1. <b>My prompt</b> ≈20 tokens', '2. Persona Description ≈30 tokens', '3. Chat History (2 messages) ≈11 tokens',
+        '4. World Info (in-chat) ≈8 tokens', '5. Chat History (1 message) ≈7 tokens',
+    ]);
+    assert.equal(totalText(f), 'Loaded lore: ≈9 tokens');
+    assert.deepEqual(f.tokenCalls, [['Lore text']]);
+    assert.doesNotMatch(section.textContent, /Private|Trimmed|Hello|Lore text/);
+    f.setSetting('group', false);
+    assert.equal(promptSection(f), section);
+    assert.deepEqual(f.metadata, {});
+});
+
+test('positive text input is counted exactly once and unaffected by negative CFG and dry runs', async () => {
+    const f = promptFixture(async text => text.trim().includes('\n') ? 45 : 10);
+    const prompt = 'Persona text\nMain text\n';
+    beginPrompt(f, 'continue');
+    f.eventSource.emit('before-combine', Object.freeze({ persona: 'Persona text', main: 'Main text', storyString: prompt }));
+    f.eventSource.emit('after-combine', { prompt, dryRun: false });
+    f.eventSource.emit('before-combine', { storyString: 'Negative', scenario: 'Negative' });
+    f.eventSource.emit('after-data', Object.freeze({ prompt, negative_prompt: 'Negative' }), false);
+    assert.deepEqual(f.tokenCalls, []);
+    f.eventSource.emit('generation-ended');
+    await settleTokens();
+    assert.deepEqual(f.tokenCalls, [[prompt], ['Persona text\n'], ['Main text\n']]);
+    const displayed = promptSection(f).textContent;
+    assert.match(displayed, /≈45 tokens.*1. Persona Description ≈10 tokens.*2. Main Prompt ≈10 tokens/);
+    assertEmptyPanel(f);
+    for (const [type, dry] of [['normal', true], ['quiet', false]]) {
+        beginPrompt(f, type, dry);
+        f.eventSource.emit('before-combine', { main: 'Different', storyString: 'Different' });
+        f.eventSource.emit('after-data', { prompt: 'Different' }, dry);
+        f.eventSource.emit('generation-ended');
+    }
+    await settleTokens();
+    assert.equal(promptSection(f).textContent, displayed);
+    assert.equal(f.tokenCalls.length, 3);
+    assert.deepEqual(f.metadata, {});
+});
+
+test('hidden lore suppresses mixed counts and totals for both completion modes', async () => {
+    const f = promptFixture(undefined, false);
+    for (const chatMode of [true, false]) {
+        beginPrompt(f);
+        f.activate([activeEntry('Z-bob-secret', 1, { content: 'Classified' })]);
+        if (chatMode) {
+            const messages = prepareMessages(f, [
+                ['charDescription', 'Public', 12], ['worldInfoBefore', 'Classified', 900], ['authorsNote', 'Mixed', 800],
+            ]);
+            f.eventSource.emit('chat-ready', { messages });
+        } else {
+            const input = 'Public\nClassified';
+            f.eventSource.emit('before-combine', { description: 'Public', worldInfoBefore: 'Classified', storyString: input });
+            f.eventSource.emit('after-data', { input }, false);
+        }
+        f.eventSource.emit('generation-ended');
+        await settleTokens();
+        assert.match(promptSection(f).textContent, /Hidden entries.*Character Description/);
+        assert.doesNotMatch(promptSection(f).textContent, /Classified|Mixed|900|800|World Info|Author/);
+        assert.equal(totalText(f), 'Loaded lore: 0 tokens');
+    }
+    assert.deepEqual(f.tokenCalls, [['Public\n']]);
+});
+
+test('failed estimates remain local and late results cannot cross generations, toggles, cleanup or chat switches', async () => {
+    for (const action of ['newer', 'disable', 'clean', 'switch', 'silent']) {
+        let finish;
+        const f = promptFixture(text => text === 'Old' ? new Promise(resolve => { finish = resolve; }) : Promise.reject(new Error('offline')));
+        await f.ready;
+        sendText(f, 'Old');
+        await settleTokens();
+        assert.match(promptSection(f).textContent, /Counting…/);
+        if (action === 'newer') sendText(f, 'New');
+        if (action === 'disable') {
+            f.promptToggle.checked = false;
+            f.promptToggle.dispatch('change');
+        }
+        if (action === 'clean') {
+            await f.context.onClean();
+            assert.equal(f.settingsHost.children.length, 0);
+            assert.equal(f.eventSource.listenerCount('chat-ready'), 0);
+            await f.context.onActivate();
+            assert.equal(f.promptToggle.checked, false);
+        }
+        if (action === 'switch' || action === 'silent') f.switchChat({}, 'chat-b', action === 'switch');
+        finish(876);
+        await settleTokens();
+        assert.doesNotMatch(f.panel.textContent, /876|Counting…/);
+        if (action === 'newer') assert.match(promptSection(f).textContent, /Unavailable/);
+        if (action === 'switch' || action === 'silent') assert.match(promptSection(f).textContent, /Waiting for generation/);
+    }
+});
+
+test('stop and chat changes discard pending submissions before tokenization', async () => {
+    const f = promptFixture();
+    for (const stop of [true, false]) {
+        beginPrompt(f);
+        const messages = prepareMessages(f, [['main', 'Pending', 50]]);
+        if (stop) f.eventSource.emit('generation-stopped');
+        else f.switchChat({}, 'chat-b', false);
+        f.eventSource.emit('chat-ready', { messages });
+    }
+    await settleTokens();
+    assert.match(promptSection(f).textContent, /Waiting for generation/);
+    assert.deepEqual(f.tokenCalls, []);
+});
+
+test('hidden outlets suppress all fields even if their content was inserted into the main prompt', async () => {
+    const f = promptFixture(undefined, false);
+    for (const chatMode of [true, false]) {
+        beginPrompt(f);
+        f.activate([activeEntry('9Z Private', 1, { content: 'Secret', position: 7 })]);
+        if (chatMode) {
+            const messages = prepareMessages(f, [['main', 'Contains Secret', 512]]);
+            f.eventSource.emit('chat-ready', { messages, type: 'normal' });
+        } else {
+            f.eventSource.emit('before-combine', { main: 'Contains Secret', storyString: 'Contains Secret' });
+            f.eventSource.emit('after-data', { prompt: 'Contains Secret' }, false);
+        }
+        await settleTokens();
+        assert.match(promptSection(f).textContent, /Hidden entries/);
+        assert.doesNotMatch(promptSection(f).textContent, /Secret|512|Main Prompt|tokens/);
+        assert.deepEqual(f.tokenCalls, []);
+    }
+    sendText(f, 'Visible');
+    await settleTokens();
+    assert.match(promptSection(f).textContent, /Main Prompt ≈7 tokens/);
+});
+
+test('late chat request edits use fallback text counts and discard stale labels for both streaming modes', async () => {
+    const f = promptFixture();
+    for (const stream of [false, true]) {
+        beginPrompt(f, 'impersonate');
+        const messages = prepareMessages(f, [['main', 'Old main', 19], ['scenario', 'Keep', 4]]);
+        const edited = Object.freeze([{ role: 'user', content: 'x' }, messages[1]]);
+        f.eventSource.emit('chat-ready', { type: 'impersonate', stream, messages: edited });
+        f.eventSource.emit('generation-ended');
+        await settleTokens();
+        assert.match(promptSection(f).textContent, /≈5 tokens.*User Message ≈1 token.*Scenario ≈4 tokens/);
+        assert.doesNotMatch(promptSection(f).textContent, /Old main|Main Prompt/);
+    }
+    assert.deepEqual(f.tokenCalls, [['x'], ['x']]);
+});
+
+test('simultaneous depth injections retain both labels and one combined message estimate', async () => {
+    const f = promptFixture();
+    f.context.extension_prompts = {
+        '2_floating_prompt': { value: 'Stay outdoors', position: 1, depth: 2, role: 0 },
+        customDepthWI_2_0: { value: 'Snowy day', position: 1, depth: 2, role: 0 },
+    };
+    beginPrompt(f);
+    const messages = prepareMessages(f, [
+        ['chatHistory-1', 'Walk', 3, 'user'],
+        ['chatHistory-2', 'Stay outdoors\nSnowy day', 9],
+        ['chatHistory-3', 'Done', 5, 'assistant'],
+    ]);
+    f.eventSource.emit('chat-ready', { messages });
+    assert.match(promptSection(f).textContent, /≈17 tokens.*2\. Author's Note \+ World Info \(in-chat\) ≈9 tokens/);
+    assert.equal(elementsWithClass(promptSection(f), 'stwii--token-row').length, 3);
+    assert.deepEqual(f.tokenCalls, []);
 });
