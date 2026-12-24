@@ -1,5 +1,19 @@
 # Validation
 
+## Version 1.7.1 — privacy and capture limits
+
+Validated on December 24, 2026. All 140 Node tests and the JavaScript syntax
+check pass.
+
+- Security regression tests cover grouped and ungrouped panels, the badge,
+  `/wi-triggered`, hidden-only activations, structured capture, legacy metadata
+  migration, and oversized event and report fields.
+- The migration removes private book identities and raw diagnostic text from
+  opened chats. A previewable offline script backs up original JSONL files before
+  scrubbing unopened chats.
+- The existing prompt breakdown setting now discloses that SillyTavern may use
+  a remote tokenizer. Hidden lore remains excluded from token requests.
+
 ## Version 1.7.0 — optional full prompt breakdown
 
 Validated on December 23, 2026.
@@ -34,7 +48,8 @@ Validated on November 16, 2026.
 - The latest empty completed scan, explicit zero count, and no-source early
   return all produce an empty report. Dry runs preserve the last actual report.
   Historical loop slices retain hidden/invalid source slots until filtering;
-  saved report data is normalized on read without rewriting it.
+  saved report data was normalized on read; version 1.7.1 now scrubs and saves
+  privacy-sensitive extension metadata when an older chat is opened.
 - Runtime context checks are independent of cleanup generation. Delayed badge
   animations cannot overwrite a newer count, and captured message text remains
   stable through settings redraws. Prepared base-note snapshots survive the WI

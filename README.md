@@ -17,10 +17,41 @@ The floating book icon can be dragged to a different location (right-click to en
 Visibility and privacy
 - Entries from hidden lorebooks are omitted from /wi-report for non-admin users.
 - All counts in the report (summary and per-loop) reflect only visible entries.
+- The floating panel, its badge, token estimates, and `/wi-triggered` also omit hidden entries for non-admin users. The panel shows one generic placeholder when hidden entries activated.
 
 ![hidden lorebook](https://github.com/aikohanasaki/imagehost/blob/main/wii-listwithhide.png)
 
 ![report omits hidden books](https://github.com/aikohanasaki/imagehost/blob/main/wii-hiddenreport.png)
+
+## Privacy and report capture (1.7.1)
+
+New chat report metadata never stores captures from `9Z` books (except
+`9Z Universal Commands`) or `Z-` user-scoped books, including when an admin
+generates the chat. Admins can still inspect active entries in the panel and
+`/wi-triggered`, but private entries do not appear in saved historical reports.
+This protects the extension's metadata in raw JSONL chat exports. SillyTavern
+still provides activated entries to browser extensions, so these display and
+storage rules are not server-side access control.
+
+New captures store structured report events without raw WI diagnostic logs or
+the unused full keyword list. Each stored event is limited to 2 KiB, each build
+to 500 events, and all extension report fields together to 2 MiB. Oversized
+optional keyword details may be omitted. An older chat is scrubbed when it is
+opened with the extension active; recoverable public keywords are copied from
+legacy diagnostics into structured events before raw logs are removed. The
+extension saves that chat when the host is available to save it.
+
+To scrub **unopened** chat files as well, stop SillyTavern and run the included
+script against the relevant chat directory. It previews changes by default;
+`--write` makes a backup copy of each changed JSONL file before replacing it:
+
+```powershell
+node scripts/scrub-chat-metadata.mjs --root "E:\SillyTavern\SillyTavern\data\default-user\chats"
+node scripts/scrub-chat-metadata.mjs --root "E:\SillyTavern\SillyTavern\data\default-user\chats" --write
+```
+
+Previously exported chats and other copies need separate scrubbing. The host's
+own World Info metadata and lorebook files are outside this script's scope.
 
 ## Full prompt breakdown (1.7.0)
 
@@ -48,7 +79,7 @@ rules change what reaches the request.
 - The `≈` figures describe the input assembled by SillyTavern. Provider-side
   conversions, separate request fields such as tool definitions, and model
   billing rules can affect actual usage. Additional counts use SillyTavern's
-  configured tokenizer, which can be remote.
+  configured tokenizer, which can be remote. The setting shows this disclosure.
 
 Only the checkbox preference is saved. The breakdown adds no chat metadata.
 It displays labels and counts, and clears on chat changes, disabling the option,
@@ -101,16 +132,16 @@ settings. Token estimates are held only in memory.
 
 WorldInfo Info stores the following fields in each chat's metadata:
 
-- `stwiiActivationEvents`: activation timestamps (`ts`), exact book names and
-  entry UIDs, comments, keywords, matched primary/secondary keys, logic and reason,
+- `stwiiActivationEvents`: activation timestamps (`ts`), public book names and
+  entry UIDs, comments, matched primary/secondary keys, logic and reason,
   strategy flags, capture version, and run IDs.
-- `stwiiBuilds`: build timestamps (`startedAt`), run IDs, activated-event details,
-  and captured World Info diagnostic text.
+- `stwiiBuilds`: build timestamps (`startedAt`), run IDs, and bounded structured
+  activated-event details. New builds do not store raw diagnostic text.
 - `stwiiLastAddedCount`, `stwiiLastLoopCounts`, and `stwiiLastLoopEntryIds`: the
   latest activation total and per-loop counts and entry identities.
 
-Default retention is 1,000 activation events and five builds, with up to 2,000
-diagnostic text records per build. The **Clean extension data** action removes
+Default retention is 1,000 activation events and five builds, with up to 500
+events per build and a 2 MiB total report budget. The **Clean extension data** action removes
 these five fields; minimal generation markers remain to track deferred cleanup.
 
 ## Mobile reset position (1.6.12)
@@ -166,11 +197,12 @@ loop, and chat boundaries. Entries with the same UID in different lorebooks stay
 separate. Historical reports still accept the old `World:UID` identifiers and
 combined text logs; their keyword fallback stops at the next entry or loop. New
 reports use exact structured capture without replacing it with inferred log text.
-Existing hidden-lorebook visibility rules are unchanged. This display behavior
-does not change which lorebooks the host loads or who can access their files.
+When older chat metadata is scrubbed, recoverable public keyword matches are
+converted to structured events before the raw logs are removed. These changes
+do not affect which lorebooks the host loads or who can access their files.
 
 To install this local checkout, copy the repository into
-`public/scripts/extensions/third-party/SillyTavern-WorldInfoInfo` in your
+`data/default-user/extensions/SillyTavern-WorldInfoInfo` in your
 SillyTavern installation, then reload SillyTavern. Replace an existing copy instead
 of loading two copies of the extension. No SillyTavern core patch is required.
 

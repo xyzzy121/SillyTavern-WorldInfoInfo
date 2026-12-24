@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { EventEmitter } from 'node:events';
 import * as parser from '../wi-log-parser.js';
 import { createPromptBreakdown } from '../prompt-breakdown.js';
+import { isPersistableWorld, REPORT_LIMITS, safeLegacyLogs, sanitizeCapturedEvent, sanitizeReportMetadata } from '../metadata-safety.js';
 
 // Run the extension entry point with host/DOM adapters. This exercises console
 // boundaries, activation panel, and report callbacks without a running server.
@@ -148,6 +149,7 @@ function fixture(admin = true, handle = 'alice', extensionSettings = {}, tokeniz
     Object.assign(window, { getComputedStyle, requestAnimationFrame, cancelAnimationFrame });
     const context = {
         ...parser,
+        isPersistableWorld, REPORT_LIMITS, safeLegacyLogs, sanitizeCapturedEvent, sanitizeReportMetadata,
         createPromptBreakdown,
         console: Object.fromEntries(['debug', 'log', 'warn', 'error'].map(name => [name, (...args) => consoleCalls.push(args)])),
         window,
@@ -584,6 +586,29 @@ test('a fast chat switch before persistence starts saves only the new chat clean
     assert.equal(f.metadataSaves[0].metadata.stwiiDataGeneration, f.context.extension_settings.worldInfoInfo.cleanupGeneration);
 });
 
+test('opening an older chat scrubs private captures and saves only that chat', async () => {
+    const publicEvent = { world: 'Public book', uid: 1, primary: 'public keyword' };
+    const privateEvent = { world: '9Z private', uid: 2, primary: 'secret keyword' };
+    const metadata = {
+        stwiiActivationEvents: [publicEvent, privateEvent],
+        stwiiBuilds: [{ runId: 1, added: [publicEvent, privateEvent], logs: ["[WI] Entry 2 from '9Z private' processing"] }],
+        stwiiLastAddedCount: 2,
+        stwiiLastLoopCounts: [2],
+        stwiiLastLoopEntryIds: [[parser.entryKey('Public book', 1), parser.entryKey('9Z private', 2)]],
+        otherExtension: { keep: true },
+    };
+    const f = fixture(false, 'alice', {}, undefined, { metadata });
+    await f.ready;
+    assert.equal(f.metadataSaves.length, 1);
+    assert.equal(f.metadataSaves[0].chatId, 'chat-a');
+    assert.doesNotMatch(JSON.stringify(f.metadataSaves[0].metadata), /9Z private|secret keyword/);
+    assert.deepEqual(metadata.otherExtension, { keep: true });
+    assert.equal(metadata.stwiiLastAddedCount, 1);
+    assert.equal(JSON.stringify(metadata.stwiiLastLoopCounts), '[1]');
+    await f.context.onActivate();
+    assert.equal(f.metadataSaves.length, 1, 'a second activation must not queue another migration save');
+});
+
 test('activated books absent from the file list render without a slash-command lookup', async () => {
     const f = fixture();
     const warnings = [];
@@ -728,6 +753,47 @@ test('visible token totals follow admin and hidden-lorebook rules in both panel 
             assert.equal(totalText(f), `Loaded lore: ≈${expected.length * 2} tokens`);
             assert.equal(elementsWithClass(f.panel, 'stwii--token-breakdown').length, group ? 0 : 1);
         }
+    }
+});
+
+test('panel, badge, and wi-triggered expose only visible entries to non-admin users', async () => {
+    const entries = [
+        activeEntry('Public', 1, { content: 'Public content' }),
+        activeEntry('9Z private', 2, { content: '9Z content', comment: '9Z comment' }),
+        activeEntry('Z-bob-private', 3, { content: 'Bob content', comment: 'Bob comment' }),
+        activeEntry('Z-alice-own', 4, { content: 'Alice content' }),
+    ];
+    for (const group of [false, true]) {
+        const f = fixture(false, 'alice', { worldInfoInfo: { group } });
+        f.activate(entries);
+        await settleTokens();
+        assert.deepEqual(f.triggered().map(entry => entry.world), ['Public', 'Z-alice-own']);
+        assert.equal(f.context.window.STWII.trigger.getAttribute('data-stwii--badge-count'), '2');
+        assert.match(f.panel.textContent, /\(hidden entries\)/);
+        assert.doesNotMatch(f.panel.textContent, /9Z private|Z-bob-private|9Z comment|Bob comment/);
+        assert.ok(elementsWithClass(f.panel, 'stwii--entry').every(element => !/9Z private|Z-bob-private|9Z content|Bob content/.test(element.title ?? '')));
+        assert.deepEqual(f.tokenCalls.map(args => args[0]), ['Public content', 'Alice content']);
+        assert.equal(elementsWithClass(f.panel, 'stwii--world-name').some(element => /9Z private|Z-bob-private/.test(element.textContent)), false);
+    }
+    const admin = fixture(true, 'alice');
+    admin.activate(entries);
+    assert.equal(admin.triggered().length, 4);
+    assert.equal(admin.context.window.STWII.trigger.getAttribute('data-stwii--badge-count'), '4');
+    assert.match(admin.panel.textContent, /9Z private|Z-bob-private/);
+});
+
+test('only hidden activations leave one generic placeholder and no private count or token request', async () => {
+    for (const group of [false, true]) {
+        const f = fixture(false, 'alice', { worldInfoInfo: { group } });
+        f.activate([activeEntry('9Z private', 1, { content: 'secret' }), activeEntry('Z-bob-private', 2, { content: 'other secret' })]);
+        await settleTokens();
+        assert.deepEqual(f.triggered(), []);
+        assert.equal(f.context.window.STWII.trigger.getAttribute('data-stwii--badge-count'), '0');
+        assert.equal(totalText(f), 'Loaded lore: 0 tokens');
+        assert.deepEqual(f.tokenCalls, []);
+        assert.equal(elementsWithClass(f.panel, 'stwii--entry').length, 1);
+        assert.match(f.panel.textContent, /\(hidden entries\)/);
+        assert.doesNotMatch(f.panel.textContent, /9Z private|Z-bob-private|secret/);
     }
 });
 
@@ -1102,6 +1168,52 @@ test('actual capture and report separate duplicate UIDs with unusual names', asy
     assert.ok(report.includes('(banana)'));
     assert.ok(report.includes('Loop 1: 2 entries'));
     assert.ok(f.consoleCalls.length > 0, 'original console calls are forwarded');
+});
+
+test('new captures persist only public structured events, safe counts, and no diagnostic text', async () => {
+    for (const admin of [false, true]) {
+        const f = fixture(admin, 'alice');
+        const entries = [
+            { world: 'Public book', uid: 1, key: ['public key'] },
+            { world: '9Z private', uid: 2, key: ['private key'] },
+            { world: 'Z-alice-own', uid: 3, key: ['own key'] },
+        ];
+        start(f);
+        f.log('[WI] --- LOOP #1 START ---');
+        for (const entry of entries) {
+            processing(f, entry, `${entry.world} keyword`);
+            commit(f, entry);
+        }
+        complete(f, entries);
+        assert.deepEqual(Array.from(f.metadata.stwiiActivationEvents, event => event.world), ['Public book']);
+        assert.deepEqual(Array.from(f.metadata.stwiiBuilds[0].added, event => event.world), ['Public book']);
+        assert.equal(f.metadata.stwiiBuilds[0].logs, undefined);
+        assert.equal(f.metadata.stwiiLastAddedCount, 1);
+        assert.equal(JSON.stringify(f.metadata.stwiiLastLoopCounts), '[1]');
+        assert.equal(JSON.stringify(f.metadata.stwiiLastLoopEntryIds), JSON.stringify([[parser.entryKey('Public book', 1)]]));
+        assert.doesNotMatch(JSON.stringify(f.metadata), /9Z private|Z-alice-own|private key|own key/);
+        assert.ok(!Object.hasOwn(f.metadata.stwiiActivationEvents[0], 'keys'));
+        assert.match(await f.report(), /Public book/);
+    }
+});
+
+test('a large scan keeps the latest bounded build events and matching visible loop count', () => {
+    const f = fixture();
+    const entries = Array.from({ length: REPORT_LIMITS.buildEvents + 25 }, (_, i) => ({ world: 'Public book', uid: i + 1 }));
+    start(f);
+    f.log('[WI] --- LOOP #1 START ---');
+    for (const entry of entries) {
+        processing(f, entry, 'keyword');
+        commit(f, entry);
+    }
+    complete(f, entries);
+    const latest = f.metadata.stwiiBuilds[0].added;
+    assert.equal(latest.length, REPORT_LIMITS.buildEvents);
+    assert.equal(latest[0].uid, 26);
+    assert.equal(f.metadata.stwiiLastAddedCount, REPORT_LIMITS.buildEvents);
+    assert.equal(f.metadata.stwiiLastLoopCounts[0], REPORT_LIMITS.buildEvents);
+    assert.equal(f.metadata.stwiiLastLoopEntryIds[0].length, REPORT_LIMITS.buildEvents);
+    assert.ok(Buffer.byteLength(JSON.stringify(f.metadata)) <= REPORT_LIMITS.reportBytes);
 });
 
 test('dry runs preserve the latest actual report and scan details', async () => {

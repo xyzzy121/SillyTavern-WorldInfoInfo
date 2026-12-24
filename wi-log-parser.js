@@ -1,6 +1,8 @@
 /** Exact lorebook identities and log parsing shared by live capture and old reports. */
 const entryPrefix = /^\[WI\]\s+Entry\s+(\d+)(?=\s|$)/;
 const boundaryPattern = /^\[WI\]\s+---\s+(?:START WI SCAN|LOOP\s+#\d+\s+(?:START|RESULT)|BUILDING PROMPT|DONE)/i;
+const MAX_TRACKED_ENTRIES = 1000;
+const MAX_TRACKED_SECONDARIES = 16;
 
 function validUid(uid) {
     return (typeof uid === 'number' || (typeof uid === 'string' && /^\d+$/.test(uid)))
@@ -77,7 +79,7 @@ export function captureDetails(draft, args) {
             const keyword = typeof message === 'string' && message.startsWith('activated.') && typeof value === 'string'
                 ? value : match?.[1]?.trim();
             const target = draft.logic === 'NOT_ALL' ? draft.secondaryNon : draft.secondary;
-            if (typeof keyword === 'string' && !target.includes(keyword)) target.push(keyword);
+            if (typeof keyword === 'string' && target.length < MAX_TRACKED_SECONDARIES && !target.includes(keyword)) target.push(keyword);
         }
     }
     if (/^activated as prio winner/i.test(text)) draft.logic ??= 'PRIO_WINNER';
@@ -107,12 +109,17 @@ export class WiLogTracker {
         if (record.processing) {
             this.active = record.identity;
             // A new processing pass must not inherit failed matches from an earlier pass.
-            this.drafts.set(entryKey(world, uid), emptyDraft());
+            const key = entryKey(world, uid);
+            if (!this.drafts.has(key) && this.drafts.size >= MAX_TRACKED_ENTRIES) this.drafts.delete(this.drafts.keys().next().value);
+            this.drafts.set(key, emptyDraft());
             return null;
         }
         if (world === null && this.active?.uid === uid) world = this.active.world;
         const key = entryKey(world, uid);
-        if (!this.drafts.has(key)) this.drafts.set(key, emptyDraft());
+        if (!this.drafts.has(key)) {
+            if (this.drafts.size >= MAX_TRACKED_ENTRIES) this.drafts.delete(this.drafts.keys().next().value);
+            this.drafts.set(key, emptyDraft());
+        }
         const draft = this.drafts.get(key);
         if (/^\[WI\]\s+WORLDINFO_FORCE_ACTIVATE\s+added entry/i.test(record.text)) {
             Object.assign(draft, emptyDraft(), { logic: 'FORCE_ACTIVATE' });

@@ -1,5 +1,6 @@
 import { entryKey, normalizeEntryKey, parseEntryKey, parseDetailsFromLogs, WiLogTracker } from './wi-log-parser.js';
 import { createPromptBreakdown } from './prompt-breakdown.js';
+import { isPersistableWorld, REPORT_LIMITS, safeLegacyLogs, sanitizeCapturedEvent, sanitizeReportMetadata } from './metadata-safety.js';
 import { chat, chat_metadata, event_types, eventSource, extension_prompts, extension_prompt_types, getCurrentChatId, isChatSaving, saveMetadata, saveSettingsDebounced } from '../../../../script.js';
 import { metadata_keys, NOTE_MODULE_NAME } from '../../../authors-note.js';
 import { extension_settings } from '../../../extensions.js';
@@ -14,9 +15,9 @@ import { Popup, POPUP_TYPE } from '../../../popup.js';
 
 const STWII = (window.STWII ||= {});
 let reconcileActiveChat = null;
-STWII.MAX_ACTIVATION_EVENTS = STWII.MAX_ACTIVATION_EVENTS ?? 1000;
-STWII.MAX_BUILDS = STWII.MAX_BUILDS ?? 5;
-STWII.MAX_BUILD_LOGS = STWII.MAX_BUILD_LOGS ?? 2000;
+STWII.MAX_ACTIVATION_EVENTS = REPORT_LIMITS.events;
+STWII.MAX_BUILDS = REPORT_LIMITS.builds;
+const checkedMetadata = new WeakSet();
 
 const CHAT_REPORT_KEYS = [
     'stwiiActivationEvents',
@@ -29,11 +30,20 @@ const CHAT_REPORT_KEYS = [
 function prepareChatCleanup() {
     const generation = extension_settings.worldInfoInfo?.cleanupGeneration;
     const chatId = getCurrentChatId();
-    if (typeof generation !== 'string' || !generation.length || chatId == null || chatId === '') return null;
+    if (chatId == null || chatId === '') return null;
     const metadata = chat_metadata;
-    if (metadata.stwiiDataGeneration === generation) return null;
-    for (const key of CHAT_REPORT_KEYS) delete metadata[key];
-    metadata.stwiiDataGeneration = generation;
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return null;
+    let changed = false;
+    if (typeof generation === 'string' && generation.length && metadata.stwiiDataGeneration !== generation) {
+        for (const key of CHAT_REPORT_KEYS) delete metadata[key];
+        metadata.stwiiDataGeneration = generation;
+        changed = true;
+    }
+    if (!checkedMetadata.has(metadata)) {
+        changed = sanitizeReportMetadata(metadata) || changed;
+        checkedMetadata.add(metadata);
+    }
+    if (!changed) return null;
     return { metadata, chatId, generation };
 }
 
@@ -544,12 +554,13 @@ const init = ()=>{
         trigger.classList.remove(animation);
     };
     let currentEntryList = [];
+    let hiddenEntriesActive = false;
     let currentChat = [];
     let tokenRevision = 0;
     let tokenCounts = new Map();
     let tokenTotalLabel;
     let tokenBookLabels = [];
-    const tokenTooltip = 'Estimate of activated lorebook content using the current model tokenizer. The total sums per-book estimates. Later regex, prompt formatting, and insertion rules can change the final model input.';
+    const tokenTooltip = 'Estimate of activated lorebook content using the current model tokenizer, which may be remote. The total sums per-book estimates. Later regex, prompt formatting, and insertion rules can change the final model input.';
     const tokenNumberFormat = new Intl.NumberFormat();
 
     function formatTokenCount(state) {
@@ -615,6 +626,7 @@ const init = ()=>{
     function clearActiveEntries() {
         tokenRevision++;
         tokenCounts = new Map();
+        hiddenEntriesActive = false;
         currentEntryList = [];
         currentChat = [];
         currentAuthorNote = null;
@@ -626,9 +638,10 @@ const init = ()=>{
     const onWorldInfoActivated = (entryList)=>{
         if (disposed) return;
         ensureCurrentChatData();
+        const isVisibleWorld = getWorldVisibilityFilter();
+        hiddenEntriesActive = entryList.some(entry => entry?.disable !== true && !isVisibleWorld(entry?.world));
         if (extension_settings.worldInfoInfo?.showPromptBreakdown === true) {
-            const visible = getWorldVisibilityFilter();
-            const hidden = entryList.filter(entry => entry?.disable !== true && !visible(entry?.world));
+            const hidden = entryList.filter(entry => entry?.disable !== true && !isVisibleWorld(entry?.world));
             if (hidden.length) breakdown.markRestricted(hidden.some(entry => entry.position === world_info_position.outlet));
         }
         currentChat = chat.map(message => ({ ...message }));
@@ -639,7 +652,7 @@ const init = ()=>{
         pendingAuthorNote = null;
         const messageCount = chat.filter(message => !message.is_system).length;
         // Keep display fields separate from entries shared with the host.
-        const filtered = entryList.filter(e => e?.disable !== true).map(entry => ({
+        const filtered = entryList.filter(e => e?.disable !== true && isVisibleWorld(e?.world)).map(entry => ({
             ...entry,
             type: 'wi',
             sticky: getRemainingSticky(entry, messageCount),
@@ -658,6 +671,18 @@ const init = ()=>{
         const isGrouped = extension_settings.worldInfoInfo?.group ?? true;
         const isOrdered = extension_settings.worldInfoInfo?.order ?? true;
         const isMes = extension_settings.worldInfoInfo?.mes ?? true;
+        const isVisibleWorld = getWorldVisibilityFilter();
+        const visibleEntries = entryList.filter(entry => entry.type !== 'wi' || isVisibleWorld(entry.world));
+        const showHidden = hiddenEntriesActive || visibleEntries.length !== entryList.length;
+        const appendHiddenPlaceholder = () => {
+            const placeholder = document.createElement('div');
+            placeholder.classList.add('stwii--entry');
+            const title = document.createElement('div');
+            title.classList.add('stwii--title');
+            title.textContent = '(hidden entries)';
+            placeholder.append(title);
+            panel.append(placeholder);
+        };
         panel.innerHTML = '';
         breakdown.appendTo(panel);
         tokenBookLabels = [];
@@ -666,13 +691,16 @@ const init = ()=>{
         tokenTotalLabel.title = tokenTooltip;
         panel.append(tokenTotalLabel);
         updateTokenLabels();
-        if (entryList.length === 0) {
+        if (visibleEntries.length === 0) {
+            if (showHidden) {
+                appendHiddenPlaceholder();
+                return;
+            }
             const empty = document.createElement('div');
             empty.textContent = 'No active entries';
             panel.append(empty);
             return;
         }
-        const isVisibleWorld = getWorldVisibilityFilter();
         if (!isGrouped) {
             const breakdown = document.createElement('div');
             breakdown.classList.add('stwii--token-breakdown');
@@ -690,10 +718,10 @@ const init = ()=>{
         }
         let grouped;
         if (isGrouped) {
-            grouped = Object.groupBy(entryList, (it,idx)=>it.world);
+            grouped = Object.groupBy(visibleEntries, it => it.world);
         } else {
             grouped = {
-                'WI Entries': [...entryList],
+                'WI Entries': [...visibleEntries],
             };
         }
         const getEntryTitle = entry => typeof entry.comment === 'string' && entry.comment.length
@@ -730,31 +758,8 @@ const init = ()=>{
                 name.classList.add('stwii--world-name');
                 name.textContent = world;
                 w.append(name);
-                if (isGrouped && isVisibleWorld(world)) w.append(createTokenLabel(world));
+                if (isGrouped) w.append(createTokenLabel(world));
                 panel.append(w);
-                if (isGrouped && !isVisibleWorld(world)) {
-                    const placeholder = document.createElement('div'); {
-                        placeholder.classList.add('stwii--entry');
-                        placeholder.title = '';
-                        const strat = document.createElement('div'); {
-                            strat.classList.add('stwii--strategy');
-                            placeholder.append(strat);
-                        }
-                        const title = document.createElement('div'); {
-                            title.classList.add('stwii--title');
-                            title.textContent = '(hidden entries)';
-                            placeholder.append(title);
-                        }
-                        const sticky = document.createElement('div'); {
-                            sticky.classList.add('stwii--sticky');
-                            sticky.textContent = '';
-                            sticky.title = '';
-                            placeholder.append(sticky);
-                        }
-                        panel.append(placeholder);
-                    }
-                    continue;
-                }
                 entries.sort((a,b)=>{
                     if (isOrdered) {
                         // order by strategy / depth / order
@@ -833,9 +838,7 @@ const init = ()=>{
                         currentDepth = depth;
                     }
                 }
-                let hadHidden = false;
                 for (const entry of entries) {
-                    if (!isGrouped && entry.type === 'wi' && !isVisibleWorld(entry.world)) { hadHidden = true; continue; }
                     const e = document.createElement('div'); {
                         e.classList.add('stwii--entry');
                         const wipChar = [world_info_position.before, world_info_position.after];
@@ -896,30 +899,9 @@ const init = ()=>{
                         panel.append(e);
                     }
                 }
-                if (!isGrouped && hadHidden) {
-                    const placeholder = document.createElement('div'); {
-                        placeholder.classList.add('stwii--entry');
-                        placeholder.title = '';
-                        const strat = document.createElement('div'); {
-                            strat.classList.add('stwii--strategy');
-                            placeholder.append(strat);
-                        }
-                        const title = document.createElement('div'); {
-                            title.classList.add('stwii--title');
-                            title.textContent = '(hidden entries)';
-                            placeholder.append(title);
-                        }
-                        const sticky = document.createElement('div'); {
-                            sticky.classList.add('stwii--sticky');
-                            sticky.textContent = '';
-                            sticky.title = '';
-                            placeholder.append(sticky);
-                        }
-                        panel.append(placeholder);
-                    }
-                }
             }
         }
+        if (showHidden) appendHiddenPlaceholder();
     };
 
     const breakdown = createPromptBreakdown({
@@ -945,7 +927,7 @@ const init = ()=>{
     let stwiiDryRunActive = false;
 function startBuildSession() {
         STWII.currentRunId = Math.max(Date.now(), (STWII.currentRunId ?? 0) + 1);
-        stwiiCurrentBuild = { runId: STWII.currentRunId, startedAt: Date.now(), added: [], logs: [] };
+        stwiiCurrentBuild = { runId: STWII.currentRunId, startedAt: Date.now(), added: [] };
     }
 function endBuildSession() {
         if (!stwiiCurrentBuild) return;
@@ -954,6 +936,7 @@ function endBuildSession() {
         chat_metadata.stwiiBuilds.push(stwiiCurrentBuild);
         // Enforce retention: last 5 builds; purge global events for dropped builds
         trimBuilds();
+        sanitizeReportMetadata(chat_metadata);
         stwiiCurrentBuild = null;
     }
 
@@ -967,20 +950,20 @@ function endBuildSession() {
         const activation = logTracker.observe(args);
         if (!activation || stwiiDryRunActive) return;
         const { entry: entryObj, draft: d } = activation;
-        ensureEventArray();
+        if (!isPersistableWorld(entryObj.world)) return;
         // Fallback: if AND_ALL but no captured secondaries, include all entry secondaries
         const sec = (d.logic === 'AND_ALL' && (!d.secondary || d.secondary.length === 0) && Array.isArray(entryObj.keysecondary))
-            ? [...entryObj.keysecondary]
-            : [...(d.secondary || []), ...(d.secondaryNon || [])];
+            ? entryObj.keysecondary.slice(0, REPORT_LIMITS.secondaryKeys * 4)
+            : [...(d.secondary || []).slice(0, REPORT_LIMITS.secondaryKeys),
+                ...(d.secondaryNon || []).slice(0, REPORT_LIMITS.secondaryKeys)];
 
-        const ev = {
+        const captured = {
             ts: Date.now(),
             world: entryObj.world,
             uid: entryObj.uid,
             comment: entryObj.comment ?? '',
             constant: entryObj.constant === true,
             vectorized: entryObj.vectorized === true,
-            keys: Array.isArray(entryObj.key) ? [...entryObj.key] : [],
             captureVersion: 2,
             primary: d.primary,
             secondary: sec,
@@ -996,18 +979,21 @@ function endBuildSession() {
             })(),
         };
 
-        ev.runId = (stwiiCurrentBuild && stwiiCurrentBuild.runId) ? stwiiCurrentBuild.runId : (window.STWII?.currentRunId ?? null);
+        captured.runId = (stwiiCurrentBuild && stwiiCurrentBuild.runId) ? stwiiCurrentBuild.runId : (window.STWII?.currentRunId ?? null);
+        const ev = sanitizeCapturedEvent(captured);
+        if (!ev) return;
         ensureEventArray();
         pushBounded(chat_metadata.stwiiActivationEvents, ev, STWII.MAX_ACTIVATION_EVENTS);
 
         // Track per-loop event IDs if inside a loop
-        if (Array.isArray(stwiiCurrentLoopEventIds) && stwiiActiveLoopIndex >= 0) {
+        if (Array.isArray(stwiiCurrentLoopEventIds) && stwiiActiveLoopIndex >= 0
+            && stwiiActiveLoopIndex < REPORT_LIMITS.loops) {
             while (stwiiCurrentLoopEventIds.length <= stwiiActiveLoopIndex) stwiiCurrentLoopEventIds.push([]);
-            stwiiCurrentLoopEventIds[stwiiActiveLoopIndex].push(entryKey(entryObj.world, entryObj.uid));
+            pushBounded(stwiiCurrentLoopEventIds[stwiiActiveLoopIndex], entryKey(entryObj.world, entryObj.uid), REPORT_LIMITS.buildEvents);
         }
 
         // Track in current build session if present
-        if (stwiiCurrentBuild) stwiiCurrentBuild.added.push(ev);
+        if (stwiiCurrentBuild) pushBounded(stwiiCurrentBuild.added, ev, REPORT_LIMITS.buildEvents);
 
     }
 
@@ -1048,7 +1034,6 @@ function endBuildSession() {
     function captureWiLog(args) {
         if (disposed) return;
         const first = typeof args[0] === 'string' ? args[0] : '';
-        const asText = args.filter(arg => typeof arg === 'string').join(' ');
         if (!/^\[WI\]/.test(first)) return;
         ensureCurrentChatData();
         const isStart = /^\[WI\]\s+--- START WI SCAN/.test(first);
@@ -1070,47 +1055,57 @@ function endBuildSession() {
             startBuildSession();
         }
         if (isBuilding && !stwiiCurrentBuild) startBuildSession();
-        if (stwiiCurrentBuild && asText) pushBounded(stwiiCurrentBuild.logs, asText, STWII.MAX_BUILD_LOGS);
 
         const loopStart = first.match(/^\[WI\]\s+---\s+LOOP\s+#(\d+)\s+START\s+---/i);
         if (loopStart && Array.isArray(stwiiCurrentLoopEventIds)) {
             const index = Number(loopStart[1]) - 1;
-            if (Number.isSafeInteger(index) && index >= 0) {
+            if (Number.isSafeInteger(index) && index >= 0 && index < REPORT_LIMITS.loops) {
                 while (stwiiCurrentLoopEventIds.length <= index) stwiiCurrentLoopEventIds.push([]);
                 while (stwiiCurrentLoopCounts.length <= index) stwiiCurrentLoopCounts.push(0);
                 while (stwiiCurrentLoopEntryIds.length <= index) stwiiCurrentLoopEntryIds.push(null);
                 stwiiActiveLoopIndex = index;
             }
         }
-        handleWiDebugArgs(args);
+        // Large diagnostic payloads are still forwarded to the original console,
+        // but never copied into the tracker or chat metadata.
+        if (args.length <= 16 && !args.some(arg => typeof arg === 'string' && arg.length > REPORT_LIMITS.legacyLogChars)) handleWiDebugArgs(args);
         if (/^\[WI\]\s+---\s+LOOP\s+#\d+\s+RESULT\s+---/i.test(first)) stwiiActiveLoopIndex = -1;
 
         const loopResult = first.match(/^\[WI\]\s+Successfully\s+activated\s+(\d+)\s+new\s+entries\s+to\s+prompt/i);
         if (loopResult && !stwiiDryRunActive && Array.isArray(stwiiCurrentLoopCounts)) {
             const count = Number(loopResult[1]);
-            const entries = args.find(arg => Array.isArray(arg) && arg.length === count
-                && arg.every(entry => entry && typeof entry.world === 'string' && Number.isSafeInteger(entry.uid)));
-            const ids = entries ? entries.map(entry => entryKey(entry.world, entry.uid)) : null;
+            const entries = count <= REPORT_LIMITS.events ? args.find(arg => Array.isArray(arg) && arg.length === count
+                && arg.every(entry => entry && typeof entry.world === 'string' && Number.isSafeInteger(entry.uid))) : null;
+            const ids = entries ? entries.filter(entry => isPersistableWorld(entry.world))
+                .slice(0, REPORT_LIMITS.buildEvents).map(entry => entryKey(entry.world, entry.uid)) : null;
             const index = stwiiCurrentLoopCounts.length - 1;
-            if (index < 0) {
-                stwiiCurrentLoopCounts.push(count);
+            if (index < 0 && stwiiCurrentLoopCounts.length < REPORT_LIMITS.loops) {
+                stwiiCurrentLoopCounts.push(ids?.length ?? 0);
                 stwiiCurrentLoopEntryIds.push(ids);
-            } else {
-                stwiiCurrentLoopCounts[index] = count;
+            } else if (index >= 0) {
+                stwiiCurrentLoopCounts[index] = ids?.length ?? 0;
                 stwiiCurrentLoopEntryIds[index] = ids;
             }
         }
         if (isBuilding && !stwiiDryRunActive && Array.isArray(stwiiCurrentLoopCounts)) {
-            chat_metadata.stwiiLastLoopCounts = [...stwiiCurrentLoopCounts];
             // The engine's result array can include budget-excluded entries. Prefer
             // actual commit IDs whenever present, preserving array fallback for old hosts.
+            let remaining = REPORT_LIMITS.loopIds;
             chat_metadata.stwiiLastLoopEntryIds = stwiiCurrentLoopCounts.map((_, index) => {
                 const committed = stwiiCurrentLoopEventIds?.[index];
-                return Array.isArray(committed) ? [...committed] : stwiiCurrentLoopEntryIds?.[index] ?? null;
+                const ids = Array.isArray(committed) ? committed : stwiiCurrentLoopEntryIds?.[index];
+                if (!Array.isArray(ids)) return null;
+                const safe = ids.filter(id => {
+                    const identity = parseEntryKey(id);
+                    return identity && isPersistableWorld(identity.world);
+                }).slice(0, remaining);
+                remaining -= safe.length;
+                return safe;
             });
+            chat_metadata.stwiiLastLoopCounts = chat_metadata.stwiiLastLoopEntryIds.map(ids => ids?.length ?? 0);
         }
         const added = first.match(/^\[WI\]\s+Adding\s+(\d+)\s+entries\s+to\s+prompt\b/i);
-        if (added && !stwiiDryRunActive) chat_metadata.stwiiLastAddedCount = Number(added[1]);
+        if (added && !stwiiDryRunActive) chat_metadata.stwiiLastAddedCount = Number(added[1]) === 0 ? 0 : stwiiCurrentBuild?.added.length ?? 0;
         if (isDone) {
             endBuildSession();
             stwiiDryRunActive = false;
@@ -1187,7 +1182,8 @@ window.STWII.destroy = function() {
         callback: (args, value)=>{
             if (disposed) return '[]';
             ensureCurrentChatData();
-            return JSON.stringify(currentEntryList);
+            const isVisibleWorld = getWorldVisibilityFilter();
+            return JSON.stringify(currentEntryList.filter(entry => isVisibleWorld(entry.world)));
         },
         returns: 'list of triggered WI entries',
         helpString: 'Get the list of World Info entries triggered on the last generation.',
@@ -1265,7 +1261,7 @@ window.STWII.destroy = function() {
             });
 
             // Build keyword overrides from build logs (diagnostic parsing per loop)
-            const logLines = Array.isArray(lastBuild?.logs) ? lastBuild.logs.map(line => typeof line === 'string' ? line : '') : [];
+            const logLines = safeLegacyLogs(lastBuild?.logs) ?? [];
             const loopRanges = [];
             if (logLines.length) {
                 for (let i = 0; i < logLines.length; i++) {
